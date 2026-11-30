@@ -4,11 +4,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import java.io.InputStream
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.atan2
-import kotlin.math.cos
-import kotlin.math.sin
+import kotlin.math.sqrt
 
 data class CoverPalette(
     val primaryArgb: Int,
@@ -26,10 +23,22 @@ data class CoverPalette(
 
 object AlbumPaletteExtractor {
 
+    private data class ColorCluster(
+        var sumR: Float,
+        var sumG: Float,
+        var sumB: Float,
+        var weight: Float,
+        var count: Int,
+    ) {
+        val meanR: Float get() = sumR / weight.coerceAtLeast(0.001f)
+        val meanG: Float get() = sumG / weight.coerceAtLeast(0.001f)
+        val meanB: Float get() = sumB / weight.coerceAtLeast(0.001f)
+    }
+
     /**
-     * Decodes a crisp 96x96 ARGB_8888 thumbnail and extracts the 3 most representative
-     * cover colors using 36-bin (10-deg) circular HSV histogram clustering.
-     * Avoids turning beige/cream/skin into fake orange and preserves true reds/purples/blues.
+     * Decodes a crisp <= 96x96 ARGB_8888 thumbnail and extracts the 3 most faithful
+     * cover colors using 3D quantized RGB clustering + area-balanced chroma scoring.
+     * Avoids hue twisting, cross-hue graying, and false orange on beige/cream covers.
      */
     fun extractFromBytes(bytes: ByteArray): CoverPalette {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -65,15 +74,7 @@ object AlbumPaletteExtractor {
         val pixels = IntArray(w * h)
         bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        // 36 hue bins (10 degrees each) -> fine hue resolution prevents orange/red/pink bleed
-        val bucketCount = 36
-        val bucketWeight = FloatArray(bucketCount)
-        val bucketCos = FloatArray(bucketCount)
-        val bucketSin = FloatArray(bucketCount)
-        val bucketSat = FloatArray(bucketCount)
-        val bucketVal = FloatArray(bucketCount)
-        val bucketCountPx = IntArray(bucketCount)
-
+        val cells = HashMap<Int, ColorCluster>(256)
         var fallbackWeight = 0f
         var fallbackR = 0f
         var fallbackG = 0f
@@ -82,7 +83,7 @@ object AlbumPaletteExtractor {
         val hsv = FloatArray(3)
         val cx = w * 0.5f
         val cy = h * 0.5f
-        val maxDist = (w + h) * 0.40f
+        val maxDist = (w + h) * 0.42f
         val totalPixels = (w * h).coerceAtLeast(1)
 
         for (y in 0 until h) {
@@ -91,21 +92,19 @@ object AlbumPaletteExtractor {
                 val r = (px shr 16) and 0xFF
                 val g = (px shr 8) and 0xFF
                 val b = px and 0xFF
+                val maxC = maxOf(r, g, b)
+                if (maxC < 20) continue
+
                 Color.RGBToHSV(r, g, b, hsv)
-                val hue = hsv[0]
                 val sat = hsv[1]
                 val valBright = hsv[2]
 
-                // Skip near-pure black pixels
-                if (valBright < 0.08f) continue
-
                 val distNorm = ((abs(x - cx) + abs(y - cy)) / maxDist.coerceAtLeast(1f)).coerceIn(0f, 1f)
-                val centerWeight = 1.25f - (0.35f * distNorm)
+                val centerWeight = 1.20f - (0.30f * distNorm)
 
-                // Neutral/cream/beige/gray/white pixels must NOT be boosted into neon orange
-                val isNeutralOrBeige = sat < 0.25f || (valBright > 0.94f && sat < 0.28f)
-                if (isNeutralOrBeige) {
-                    val fw = valBright * centerWeight * 0.30f
+                val isNeutralOrCream = sat < 0.22f || (valBright > 0.93f && sat < 0.26f)
+                if (isNeutralOrCream) {
+                    val fw = valBright * centerWeight * 0.35f
                     fallbackWeight += fw
                     fallbackR += r * fw
                     fallbackG += g * fw
@@ -113,41 +112,23 @@ object AlbumPaletteExtractor {
                     continue
                 }
 
-                // Balanced area + saturation weighting so dominant album colors always win
-                // without tiny neon text stealing the whole palette
-                val satBoost = 0.65f + (sat * 1.35f) + (sat * sat * 0.70f)
-                val valBoost = 0.45f + (valBright * 0.55f)
-                val weight = centerWeight * satBoost * valBoost
-
-                val idx = ((hue / 10f).toInt()).coerceIn(0, bucketCount - 1)
-                val rad = hue * (PI / 180.0)
-                bucketWeight[idx] += weight
-                bucketCos[idx] += (cos(rad) * weight).toFloat()
-                bucketSin[idx] += (sin(rad) * weight).toFloat()
-                bucketSat[idx] += sat * weight
-                bucketVal[idx] += valBright * weight
-                bucketCountPx[idx]++
+                // Area-faithful weight with balanced saturation/luminance preference
+                val weight = centerWeight * (0.75f + sat * 1.10f) * (0.55f + valBright * 0.45f)
+                val key = ((r shr 4) shl 8) or ((g shr 4) shl 4) or (b shr 4)
+                val existing = cells[key]
+                if (existing == null) {
+                    cells[key] = ColorCluster(r * weight, g * weight, b * weight, weight, 1)
+                } else {
+                    existing.sumR += r * weight
+                    existing.sumG += g * weight
+                    existing.sumB += b * weight
+                    existing.weight += weight
+                    existing.count += 1
+                }
             }
         }
 
-        // Mild circular neighbor smoothing for ranking only (unites 355° & 5° red covers)
-        val smoothedScores = FloatArray(bucketCount) { i ->
-            val prev = (i + bucketCount - 1) % bucketCount
-            val next = (i + 1) % bucketCount
-            bucketWeight[i] + 0.32f * (bucketWeight[prev] + bucketWeight[next])
-        }
-
-        val minPixelsRequired = (totalPixels / 120).coerceAtLeast(4)
-        val rankedBuckets = (0 until bucketCount)
-            .filter { bucketWeight[it] > 0f && bucketCountPx[it] >= minPixelsRequired }
-            .sortedByDescending { smoothedScores[it] }
-            .ifEmpty {
-                (0 until bucketCount)
-                    .filter { bucketWeight[it] > 0f && bucketCountPx[it] >= 2 }
-                    .sortedByDescending { smoothedScores[it] }
-            }
-
-        if (rankedBuckets.isEmpty()) {
+        if (cells.isEmpty()) {
             if (fallbackWeight > 0f) {
                 val avg = Color.rgb(
                     (fallbackR / fallbackWeight).toInt().coerceIn(0, 255),
@@ -157,63 +138,71 @@ object AlbumPaletteExtractor {
                 val normalized = normalizeMonochromeForLed(avg)
                 return CoverPalette(
                     primaryArgb = normalized,
-                    secondaryArgb = shiftHue(normalized, 120f, minSat = 0.25f),
-                    accentArgb = shiftHue(normalized, 220f, minSat = 0.25f),
+                    secondaryArgb = shiftHue(normalized, 120f, minSat = 0.22f),
+                    accentArgb = shiftHue(normalized, 220f, minSat = 0.22f),
                 )
             }
             return CoverPalette.Default
         }
 
-        val primaryIdx = rankedBuckets.first()
-        val primary = reconstructBinLedColor(
-            idx = primaryIdx,
-            bucketCount = bucketCount,
-            w = bucketWeight,
-            cosArr = bucketCos,
-            sinArr = bucketSin,
-            satArr = bucketSat,
-            valArr = bucketVal,
-        )
-
-        val primaryScore = smoothedScores[primaryIdx]
-        val secondaryIdx = rankedBuckets.firstOrNull { idx ->
-            idx != primaryIdx &&
-                smoothedScores[idx] >= primaryScore * 0.14f &&
-                hueDistanceDegrees(idx * 10f, primaryIdx * 10f) >= 38f
-        }
-        val secondary = if (secondaryIdx != null) {
-            reconstructBinLedColor(
-                idx = secondaryIdx,
-                bucketCount = bucketCount,
-                w = bucketWeight,
-                cosArr = bucketCos,
-                sinArr = bucketSin,
-                satArr = bucketSat,
-                valArr = bucketVal,
-            )
-        } else {
-            shiftHue(primary, 34f)
+        // Greedy merge of close RGB clusters (distance <= 40) from heaviest down
+        val rawSorted = cells.values.sortedByDescending { it.weight }
+        val merged = mutableListOf<ColorCluster>()
+        for (c in rawSorted) {
+            val target = merged.firstOrNull { m ->
+                rgbDistance(m.meanR, m.meanG, m.meanB, c.meanR, c.meanG, c.meanB) <= 40f
+            }
+            if (target == null) {
+                merged.add(c.copy())
+            } else {
+                target.sumR += c.sumR
+                target.sumG += c.sumG
+                target.sumB += c.sumB
+                target.weight += c.weight
+                target.count += c.count
+            }
         }
 
-        val accentIdx = rankedBuckets.firstOrNull { idx ->
-            idx != primaryIdx &&
-                idx != secondaryIdx &&
-                smoothedScores[idx] >= primaryScore * 0.10f &&
-                hueDistanceDegrees(idx * 10f, primaryIdx * 10f) >= 36f &&
-                (secondaryIdx == null || hueDistanceDegrees(idx * 10f, secondaryIdx * 10f) >= 36f)
+        val minPixels = (totalPixels / 140).coerceAtLeast(3)
+        val scored = merged
+            .filter { it.count >= minPixels }
+            .ifEmpty { merged }
+            .map { cluster ->
+                val cr = cluster.meanR.toInt().coerceIn(0, 255)
+                val cg = cluster.meanG.toInt().coerceIn(0, 255)
+                val cb = cluster.meanB.toInt().coerceIn(0, 255)
+                Color.RGBToHSV(cr, cg, cb, hsv)
+                val visualScore = cluster.weight * (0.72f + hsv[1] * 1.15f)
+                Triple(cluster, hsv[0], visualScore)
+            }
+            .sortedByDescending { it.third }
+
+        val top = scored.first()
+        val primary = normalizeClusterForLed(top.first)
+        val topScore = top.third
+
+        val secondEntry = scored.firstOrNull { entry ->
+            entry !== top &&
+                entry.third >= topScore * 0.12f &&
+                isDistinctColor(top.first, top.second, entry.first, entry.second)
         }
-        val accent = if (accentIdx != null) {
-            reconstructBinLedColor(
-                idx = accentIdx,
-                bucketCount = bucketCount,
-                w = bucketWeight,
-                cosArr = bucketCos,
-                sinArr = bucketSin,
-                satArr = bucketSat,
-                valArr = bucketVal,
-            )
+        val secondary = if (secondEntry != null) {
+            normalizeClusterForLed(secondEntry.first)
         } else {
-            shiftHue(secondary, 42f)
+            shiftHue(primary, 36f)
+        }
+
+        val thirdEntry = scored.firstOrNull { entry ->
+            entry !== top &&
+                entry !== secondEntry &&
+                entry.third >= topScore * 0.08f &&
+                isDistinctColor(top.first, top.second, entry.first, entry.second) &&
+                (secondEntry == null || isDistinctColor(secondEntry.first, secondEntry.second, entry.first, entry.second))
+        }
+        val accent = if (thirdEntry != null) {
+            normalizeClusterForLed(thirdEntry.first)
+        } else {
+            shiftHue(secondary, 44f)
         }
 
         return CoverPalette(
@@ -223,41 +212,38 @@ object AlbumPaletteExtractor {
         )
     }
 
-    /**
-     * Reconstructs exact circular HSV from the winning 10-degree hue bin (plus only immediate
-     * tight 10-deg wrap neighbors if they share strong weight) so hues stay faithful without
-     * RGB cross-bin graying.
-     */
-    private fun reconstructBinLedColor(
-        idx: Int,
-        bucketCount: Int,
-        w: FloatArray,
-        cosArr: FloatArray,
-        sinArr: FloatArray,
-        satArr: FloatArray,
-        valArr: FloatArray,
-    ): Int {
-        val prev = (idx + bucketCount - 1) % bucketCount
-        val next = (idx + 1) % bucketCount
-        val neighborWeight = 0.22f
+    private fun isDistinctColor(
+        a: ColorCluster,
+        hueA: Float,
+        b: ColorCluster,
+        hueB: Float,
+    ): Boolean {
+        val rgbDist = rgbDistance(a.meanR, a.meanG, a.meanB, b.meanR, b.meanG, b.meanB)
+        val hueDist = hueDistanceDegrees(hueA, hueB)
+        return hueDist >= 34f || rgbDist >= 78f
+    }
 
-        val totalW = (w[idx] + w[prev] * neighborWeight + w[next] * neighborWeight).coerceAtLeast(0.001f)
-        val sumCos = cosArr[idx] + cosArr[prev] * neighborWeight + cosArr[next] * neighborWeight
-        val sumSin = sinArr[idx] + sinArr[prev] * neighborWeight + sinArr[next] * neighborWeight
-        val meanHue = ((Math.toDegrees(atan2(sumSin.toDouble(), sumCos.toDouble())).toFloat()) % 360f + 360f) % 360f
+    private fun rgbDistance(r1: Float, g1: Float, b1: Float, r2: Float, g2: Float, b2: Float): Float {
+        val dr = r1 - r2
+        val dg = g1 - g2
+        val db = b1 - b2
+        return sqrt(dr * dr + dg * dg + db * db)
+    }
 
-        val meanSat = ((satArr[idx] + satArr[prev] * neighborWeight + satArr[next] * neighborWeight) / totalW)
-            .coerceIn(0f, 1f)
-        val meanVal = ((valArr[idx] + valArr[prev] * neighborWeight + valArr[next] * neighborWeight) / totalW)
-            .coerceIn(0f, 1f)
-
-        // Preserve pastel vs vivid distinction while making vivid cover hues pop on car LEDs
-        val ledSat = when {
-            meanSat < 0.32f -> (meanSat * 1.45f).coerceIn(0.35f, 0.58f)
-            else -> meanSat.coerceAtLeast(0.84f)
+    private fun normalizeClusterForLed(cluster: ColorCluster): Int {
+        val r = cluster.meanR.toInt().coerceIn(0, 255)
+        val g = cluster.meanG.toInt().coerceIn(0, 255)
+        val b = cluster.meanB.toInt().coerceIn(0, 255)
+        val hsv = FloatArray(3)
+        Color.RGBToHSV(r, g, b, hsv)
+        // Preserve exact hue; keep dark covers bright enough on car strips without distorting pastel vs vivid
+        hsv[1] = if (hsv[1] >= 0.42f) {
+            hsv[1].coerceAtLeast(0.76f)
+        } else {
+            (hsv[1] * 1.25f).coerceIn(0.32f, 0.65f)
         }
-        val ledVal = meanVal.coerceAtLeast(0.88f)
-        return Color.HSVToColor(floatArrayOf(meanHue, ledSat, ledVal))
+        hsv[2] = hsv[2].coerceAtLeast(0.86f)
+        return Color.HSVToColor(hsv)
     }
 
     private fun normalizeMonochromeForLed(argb: Int): Int {
@@ -268,7 +254,7 @@ object AlbumPaletteExtractor {
         return Color.HSVToColor(hsv)
     }
 
-    private fun shiftHue(argb: Int, deltaDeg: Float, minSat: Float = 0.78f): Int {
+    private fun shiftHue(argb: Int, deltaDeg: Float, minSat: Float = 0.74f): Int {
         val hsv = FloatArray(3)
         Color.colorToHSV(argb, hsv)
         hsv[0] = ((hsv[0] + deltaDeg) % 360f + 360f) % 360f

@@ -281,7 +281,8 @@ class SpotifyRepository(private val prefsStore: PrefsStore) {
             var thumbUrl: String? = null
             if (images != null && images.length() > 0) {
                 largeUrl = images.optJSONObject(0)?.optString("url")
-                thumbUrl = images.optJSONObject(images.length() - 1)?.optString("url") ?: largeUrl
+                val mediumIdx = if (images.length() >= 2) 1 else images.length() - 1
+                thumbUrl = images.optJSONObject(mediumIdx)?.optString("url") ?: largeUrl
             }
 
             TrackPollResult.Playing(

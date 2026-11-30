@@ -108,14 +108,16 @@ object LedProtocol {
     }
 
     /**
-     * Applies LED perceptual gamma + stray channel cleanup so red stays pure red
-     * and secondary diode bleed doesn't wash out colors, then maps wire ColorOrder.
+     * Applies LED perceptual gamma + stray channel cleanup + addressable strip diode balance
+     * so 0x7B SPI strips match 0x7E footwells instead of looking pink/cool on reds.
      */
     fun mapRgbForStrip(
         argb: Int,
         brightnessPercent: Int,
         colorOrder: ColorOrder = ColorOrder.RGB,
         pureLedCalibration: Boolean = true,
+        isAddressableStrip: Boolean = false,
+        stripBalancePercent: Int = 65,
     ): Triple<Int, Int, Int> {
         var r = (argb shr 16) and 0xFF
         var g = (argb shr 8) and 0xFF
@@ -126,12 +128,28 @@ object LedProtocol {
             val minC = minOf(r, g, b)
             val isNeutralWhite = (maxC - minC) < 28 && maxC > 160
             if (!isNeutralWhite && maxC > 0) {
-                val rf = calibrateChannel(r, maxC)
-                val gf = calibrateChannel(g, maxC)
-                val bf = calibrateChannel(b, maxC)
-                r = rf
-                g = gf
-                b = bf
+                val gamma = if (isAddressableStrip) 2.10 else 1.65
+                r = calibrateChannel(r, maxC, gamma)
+                g = calibrateChannel(g, maxC, gamma)
+                b = calibrateChannel(b, maxC, gamma)
+            }
+        }
+
+        // Addressable SPI strips (0x7B) emit stronger blue/green than 12V footwells (0x7E),
+        // which can turn warm/crimson reds pink unless minor blue/green mix is balanced relative to red.
+        if (isAddressableStrip && stripBalancePercent > 0 && r > 0) {
+            val bal = (stripBalancePercent.coerceIn(0, 100)) / 100f
+            if (r > b) {
+                val ratioB = b.toFloat() / r.toFloat()
+                if (ratioB < 0.72f) {
+                    val bAtten = (1f - (bal * 0.78f)).coerceIn(0.15f, 1f)
+                    b = (b * bAtten).roundToInt().coerceIn(0, 255)
+                    if (b < (r * 0.14f * bal).roundToInt()) b = 0
+                }
+            }
+            if (r > g * 2) {
+                val gAtten = (1f - (bal * 0.45f)).coerceIn(0.45f, 1f)
+                g = (g * gAtten).roundToInt().coerceIn(0, 255)
             }
         }
 
@@ -150,16 +168,15 @@ object LedProtocol {
         }
     }
 
-    private fun calibrateChannel(channel: Int, maxChannel: Int): Int {
+    private fun calibrateChannel(channel: Int, maxChannel: Int, gamma: Double = 1.85): Int {
         if (channel == 0) return 0
         val ratio = channel.toFloat() / maxChannel.toFloat()
-        // Smooth soft-knee suppression + perceptual LED gamma 1.85 so colors stay true on diodes
         if (ratio < 0.11f) return 0
         val kneeFactor = if (ratio < 0.28f) {
             ((ratio - 0.11f) / 0.17f).coerceIn(0f, 1f)
         } else 1f
         val normalized = channel / 255.0
-        val gammaCorrected = normalized.pow(1.85) * kneeFactor
+        val gammaCorrected = normalized.pow(gamma) * kneeFactor
         return (gammaCorrected * 255.0).roundToInt().coerceIn(0, 255)
     }
 
@@ -169,9 +186,20 @@ object LedProtocol {
         brightnessPercent: Int,
         colorOrder: ColorOrder = ColorOrder.RGB,
         pureLedCalibration: Boolean = true,
+        stripBalancePercent: Int = 65,
     ): ByteArray {
         val p = if (profile == ProtocolProfile.AUTO) ProtocolProfile.LEDCAR_01 else profile
-        val (c1, c2, c3) = mapRgbForStrip(argb, brightnessPercent, colorOrder, pureLedCalibration)
+        val isSpiStrip = p == ProtocolProfile.LEDCAR_01 ||
+            p == ProtocolProfile.LEDCAR_01_ONLY_7B ||
+            p == ProtocolProfile.LEDCAR_01_ALT
+        val (c1, c2, c3) = mapRgbForStrip(
+            argb = argb,
+            brightnessPercent = brightnessPercent,
+            colorOrder = colorOrder,
+            pureLedCalibration = pureLedCalibration,
+            isAddressableStrip = isSpiStrip,
+            stripBalancePercent = stripBalancePercent,
+        )
 
         return when (p) {
             ProtocolProfile.LEDCAR_01, ProtocolProfile.LEDCAR_01_ONLY_7B, ProtocolProfile.AUTO -> byteArrayOf(
@@ -236,7 +264,8 @@ object LedProtocol {
 
     /**
      * Builds the full list of color packets for a controller.
-     * For LEDCAR_01 (Dual), sends BOTH 0x7B (addressable strips) AND 0x7E (door-box footwells).
+     * For LEDCAR_01 (Dual), sends BOTH 0x7B (addressable strips) AND 0x7E (door-box footwells)
+     * with matched diode balance.
      */
     fun buildColorPackets(
         profile: ProtocolProfile,
@@ -245,6 +274,7 @@ object LedProtocol {
         brightnessPercent: Int,
         colorOrder: ColorOrder = ColorOrder.RGB,
         pureLedCalibration: Boolean = true,
+        stripBalancePercent: Int = 65,
     ): List<ByteArray> {
         val p = if (profile == ProtocolProfile.AUTO) ProtocolProfile.LEDCAR_01 else profile
         return if (p == ProtocolProfile.LEDCAR_01) {
@@ -254,6 +284,7 @@ object LedProtocol {
                 brightnessPercent = brightnessPercent,
                 colorOrder = colorOrder,
                 pureLedCalibration = pureLedCalibration,
+                stripBalancePercent = stripBalancePercent,
             )
             val pkt7E = buildColorPacket(
                 profile = ProtocolProfile.ELK_LED_LAMP,
@@ -261,6 +292,7 @@ object LedProtocol {
                 brightnessPercent = brightnessPercent,
                 colorOrder = colorOrder,
                 pureLedCalibration = pureLedCalibration,
+                stripBalancePercent = 0,
             )
             listOf(pkt7B, pkt7E)
         } else {
@@ -271,6 +303,7 @@ object LedProtocol {
                     brightnessPercent = brightnessPercent,
                     colorOrder = colorOrder,
                     pureLedCalibration = pureLedCalibration,
+                    stripBalancePercent = stripBalancePercent,
                 )
             )
         }

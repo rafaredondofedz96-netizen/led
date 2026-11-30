@@ -28,6 +28,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -466,8 +468,10 @@ internal fun DiscoveredDevicesCard(
 internal fun ColorCalibrationCard(
     colorOrder: ColorOrder,
     pureCalibration: Boolean,
+    stripBalancePercent: Int,
     onSelectColorOrder: (ColorOrder) -> Unit,
     onTogglePureCalibration: (Boolean) -> Unit,
+    onStripBalanceChange: (Int) -> Unit,
 ) {
     Surface(
         shape = MaterialTheme.shapes.large,
@@ -501,6 +505,42 @@ internal fun ColorCalibrationCard(
                     checked = pureCalibration,
                     onCheckedChange = onTogglePureCalibration,
                     modifier = Modifier.testTag("pure_led_cal_switch"),
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Igualar Tiras ↔ Reposapiés (Anti-Rosa)",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "$stripBalancePercent%",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = NeonCyan,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                Text(
+                    text = "Reduce el azul/verde residual en las tiras (0x7B) para que rojos y cálidos coincidan exactamente con los reposapiés.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary,
+                )
+                Slider(
+                    value = stripBalancePercent.toFloat(),
+                    onValueChange = { onStripBalanceChange(it.toInt()) },
+                    valueRange = 0f..100f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = NeonCyan,
+                        activeTrackColor = NeonCyan,
+                        inactiveTrackColor = CockpitBorder,
+                    ),
+                    modifier = Modifier.testTag("strip_balance_slider"),
                 )
             }
 

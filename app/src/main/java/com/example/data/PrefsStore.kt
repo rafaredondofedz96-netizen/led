@@ -91,6 +91,7 @@ data class SavedAppPrefs(
     val deviceProfiles: Map<String, ProtocolProfile> = emptyMap(),
     val deviceColorOrders: Map<String, ColorOrder> = emptyMap(),
     val pureLedCalibration: Boolean = true,
+    val stripBalancePercent: Int = 65,
     val powerOn: Boolean = true,
     val brightness: Int = 85,
     val effectSpeed: Int = 55,
@@ -134,6 +135,7 @@ class PrefsStore(context: Context) {
         val DEVICE_PROFILES_SET = stringSetPreferencesKey("device_protocols_set")
         val DEVICE_COLOR_ORDERS_SET = stringSetPreferencesKey("device_color_orders_set")
         val PURE_LED_CAL = booleanPreferencesKey("led_pure_calibration")
+        val STRIP_BALANCE_PERCENT = intPreferencesKey("strip_balance_percent")
         val POWER_ON = booleanPreferencesKey("led_power_on")
         val BRIGHTNESS = intPreferencesKey("led_brightness")
         val SPEED = intPreferencesKey("led_speed")
@@ -198,6 +200,7 @@ class PrefsStore(context: Context) {
             deviceProfiles = devProfiles,
             deviceColorOrders = devColorOrders,
             pureLedCalibration = p[Keys.PURE_LED_CAL] ?: true,
+            stripBalancePercent = (p[Keys.STRIP_BALANCE_PERCENT] ?: 65).coerceIn(0, 100),
             powerOn = p[Keys.POWER_ON] ?: true,
             brightness = (p[Keys.BRIGHTNESS] ?: 85).coerceIn(5, 100),
             effectSpeed = (p[Keys.SPEED] ?: 55).coerceIn(5, 100),
@@ -325,6 +328,10 @@ class PrefsStore(context: Context) {
 
     suspend fun setPureLedCalibration(enabled: Boolean) {
         dataStore.edit { it[Keys.PURE_LED_CAL] = enabled }
+    }
+
+    suspend fun setStripBalancePercent(percent: Int) {
+        dataStore.edit { it[Keys.STRIP_BALANCE_PERCENT] = percent.coerceIn(0, 100) }
     }
 
     suspend fun setPowerOn(on: Boolean) {

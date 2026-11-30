@@ -66,6 +66,7 @@ fun BluetoothScreen(
     onSelectColorOrder: (ColorOrder) -> Unit,
     onSelectDeviceColorOrder: (String, ColorOrder?) -> Unit,
     onTogglePureCalibration: (Boolean) -> Unit,
+    onStripBalanceChange: (Int) -> Unit,
     onToggleAutoConnect: (Boolean) -> Unit,
     onToggleAutoOpenOnCarStart: (Boolean) -> Unit,
     onToggleAutoEnableBluetooth: (Boolean) -> Unit,
@@ -110,8 +111,10 @@ fun BluetoothScreen(
                 ColorCalibrationCard(
                     colorOrder = state.prefs.colorOrder,
                     pureCalibration = state.prefs.pureLedCalibration,
+                    stripBalancePercent = state.prefs.stripBalancePercent,
                     onSelectColorOrder = onSelectColorOrder,
                     onTogglePureCalibration = onTogglePureCalibration,
+                    onStripBalanceChange = onStripBalanceChange,
                 )
                 ProtocolSelectorCard(
                     selected = ble.selectedProfile,
@@ -168,8 +171,10 @@ fun BluetoothScreen(
             ColorCalibrationCard(
                 colorOrder = state.prefs.colorOrder,
                 pureCalibration = state.prefs.pureLedCalibration,
+                stripBalancePercent = state.prefs.stripBalancePercent,
                 onSelectColorOrder = onSelectColorOrder,
                 onTogglePureCalibration = onTogglePureCalibration,
+                onStripBalanceChange = onStripBalanceChange,
             )
             ProtocolSelectorCard(
                 selected = ble.selectedProfile,

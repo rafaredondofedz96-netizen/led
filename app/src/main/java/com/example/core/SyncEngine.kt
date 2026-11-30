@@ -271,6 +271,7 @@ class SyncEngine(
             brightnessPercent = saved.brightness,
             colorOrder = saved.colorOrder,
             pureLedCalibration = saved.pureLedCalibration,
+            stripBalancePercent = saved.stripBalancePercent,
         )
     }
 
@@ -476,13 +477,14 @@ class SyncEngine(
                         brightnessPercent = outBrightness.roundToInt().coerceIn(5, 100),
                         defaultColorOrder = saved.colorOrder,
                         pureLedCalibration = saved.pureLedCalibration,
+                        stripBalancePercent = saved.stripBalancePercent,
                     )
                 }
 
                 val speedFactor = if (saved.coverSyncStyle == CoverSyncStyle.NIGHT_CRUISE) 0.5f else 1f
                 val phaseStep = (0.010f + (saved.transitionSpeed / 100f) * 0.030f) * speedFactor
                 phase = (phase + phaseStep) % 1f
-                delay(155L)
+                delay(135L)
             }
         }
     }
@@ -798,6 +800,18 @@ class SyncEngine(
         }
     }
 
+    fun setStripBalancePercent(percent: Int) {
+        val clamped = percent.coerceIn(0, 100)
+        scope.launch {
+            prefsStore.setStripBalancePercent(clamped)
+            val saved = _prefs.value.copy(stripBalancePercent = clamped)
+            if (saved.powerOn) {
+                val color = if (saved.syncEnabled) _playback.value.liveLedArgb else saved.manualColorArgb
+                sendColorWithPrefs(color, saved)
+            }
+        }
+    }
+
     fun setAutoConnectBle(enabled: Boolean) {
         scope.launch {
             prefsStore.setAutoConnectBle(enabled)
@@ -864,6 +878,7 @@ class SyncEngine(
                 address = address,
                 defaultColorOrder = saved.colorOrder,
                 pureLedCalibration = saved.pureLedCalibration,
+                stripBalancePercent = saved.stripBalancePercent,
             )
             delay(1200L)
             if (saved.powerOn) {

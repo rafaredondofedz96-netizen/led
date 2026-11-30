@@ -560,6 +560,11 @@ class SymphonyBleManager(private val context: Context) {
             node.activeCharUuid = uuidStr
             node.detectedProfile = LedProtocol.detectProfile(node.name, uuidStr)
             node.status = BleConnectionStatus.CONNECTED
+            runCatching {
+                if (hasBleConnectPermission()) {
+                    g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+                }
+            }
             startNodeWriterLoop(node)
             _state.update { it.copy(statusMessage = null) }
             publishNodesState()
@@ -573,20 +578,24 @@ class SymphonyBleManager(private val context: Context) {
                 val ctrl = node.controlChannel.tryReceive().getOrNull()
                 if (ctrl != null) {
                     writeBytesToNode(node, ctrl)
-                    // Safe 85ms pacing so cheap LEDCAR-01 microcontrollers never buffer-overflow or reboot
-                    delay(85L)
+                    delay(80L)
                     continue
                 }
                 val colorBatch = node.colorChannel.tryReceive().getOrNull()
                 if (colorBatch != null) {
-                    for (pkt in colorBatch) {
-                        if (!isActive || node.status != BleConnectionStatus.CONNECTED) break
+                    colorBatch.forEachIndexed { idx, pkt ->
+                        if (!isActive || node.status != BleConnectionStatus.CONNECTED) return@forEachIndexed
                         writeBytesToNode(node, pkt)
-                        delay(78L)
+                        if (idx < colorBatch.lastIndex) {
+                            // Tight 18ms spacing between 7B strips and 7E footwells so they change simultaneously
+                            delay(18L)
+                        }
                     }
+                    // Cooldown after the pair keeps MCU packet rate safe (~7 updates/s max)
+                    delay(122L)
                     continue
                 }
-                delay(24L)
+                delay(6L)
             }
         }
     }
@@ -618,6 +627,7 @@ class SymphonyBleManager(private val context: Context) {
         brightnessPercent: Int,
         colorOrder: ColorOrder,
         pureLedCalibration: Boolean,
+        stripBalancePercent: Int = 65,
     ) {
         sendLiveColors(
             primaryArgb = argb,
@@ -626,6 +636,7 @@ class SymphonyBleManager(private val context: Context) {
             brightnessPercent = brightnessPercent,
             defaultColorOrder = colorOrder,
             pureLedCalibration = pureLedCalibration,
+            stripBalancePercent = stripBalancePercent,
         )
     }
 
@@ -636,6 +647,7 @@ class SymphonyBleManager(private val context: Context) {
         brightnessPercent: Int,
         defaultColorOrder: ColorOrder,
         pureLedCalibration: Boolean,
+        stripBalancePercent: Int = 65,
     ) {
         val connectedNodes = nodes.values
             .filter { it.status == BleConnectionStatus.CONNECTED }
@@ -659,6 +671,7 @@ class SymphonyBleManager(private val context: Context) {
                 brightnessPercent = brightnessPercent,
                 colorOrder = effectiveColorOrderFor(node, defaultColorOrder),
                 pureLedCalibration = pureLedCalibration,
+                stripBalancePercent = stripBalancePercent,
             )
             val prev = node.lastColorPackets
             if (prev != null && packetListsEqual(prev, packets)) return@forEachIndexed
@@ -679,6 +692,7 @@ class SymphonyBleManager(private val context: Context) {
         address: String,
         defaultColorOrder: ColorOrder,
         pureLedCalibration: Boolean,
+        stripBalancePercent: Int = 65,
     ) {
         val node = nodes[address] ?: return
         if (node.status != BleConnectionStatus.CONNECTED) return
@@ -694,6 +708,7 @@ class SymphonyBleManager(private val context: Context) {
             brightnessPercent = 100,
             colorOrder = order,
             pureLedCalibration = pureLedCalibration,
+            stripBalancePercent = stripBalancePercent,
         ).forEach { node.controlChannel.trySend(it) }
     }
 

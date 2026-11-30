@@ -444,6 +444,7 @@ private fun ActiveTabContent(
             onSelectColorOrder = viewModel::setColorOrder,
             onSelectDeviceColorOrder = viewModel::setDeviceColorOrder,
             onTogglePureCalibration = viewModel::setPureLedCalibration,
+            onStripBalanceChange = viewModel::setStripBalancePercent,
             onToggleAutoConnect = viewModel::setAutoConnectBle,
             onToggleAutoOpenOnCarStart = viewModel::setAutoOpenOnCarStart,
             onToggleAutoEnableBluetooth = viewModel::setAutoEnableBluetooth,

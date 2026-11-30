@@ -149,14 +149,47 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `saved app prefs v1_6_0 defaults and expanded cover styles are configured`() {
+    fun `saved app prefs defaults and strip balance are configured`() {
         val defaults = com.example.data.SavedAppPrefs()
         assertTrue(defaults.autoConnectBle)
         assertTrue(defaults.autoOpenOnCarStart)
         assertTrue(defaults.autoEnableBluetooth)
         assertFalse(defaults.manualEffectActive)
+        assertEquals(65, defaults.stripBalancePercent)
         assertEquals(CoverSyncStyle.PRIMARY_BREATHING, defaults.coverSyncStyle)
         assertTrue(CoverSyncStyle.entries.size >= 9)
+    }
+
+    @Test
+    fun `strip diode balance reduces pink blue bleed on 7B red while preserving pure blue`() {
+        // Warm crimson/coral-red that tends to look pink on 0x7B SPI strips
+        val crimsonPackets = LedProtocol.buildColorPackets(
+            profile = ProtocolProfile.LEDCAR_01,
+            stripArgb = 0xFFE62855.toInt(),
+            footwellArgb = 0xFFE62855.toInt(),
+            brightnessPercent = 100,
+            colorOrder = ColorOrder.RGB,
+            pureLedCalibration = true,
+            stripBalancePercent = 65,
+        )
+        assertEquals(2, crimsonPackets.size)
+        val stripBlue7B = crimsonPackets[0][5].toInt() and 0xFF
+        val footwellBlue7E = crimsonPackets[1][6].toInt() and 0xFF
+        assertTrue("7B strip blue ($stripBlue7B) should be lower than 7E ($footwellBlue7E)", stripBlue7B < footwellBlue7E)
+
+        // Pure blue must stay full 255 on 7B strips
+        val bluePackets = LedProtocol.buildColorPackets(
+            profile = ProtocolProfile.LEDCAR_01,
+            stripArgb = 0xFF0000FF.toInt(),
+            footwellArgb = 0xFF0000FF.toInt(),
+            brightnessPercent = 100,
+            colorOrder = ColorOrder.RGB,
+            pureLedCalibration = true,
+            stripBalancePercent = 65,
+        )
+        assertEquals(0, bluePackets[0][3].toInt() and 0xFF)
+        assertEquals(0, bluePackets[0][4].toInt() and 0xFF)
+        assertEquals(255, bluePackets[0][5].toInt() and 0xFF)
     }
 
     @Test
@@ -165,8 +198,8 @@ class ExampleUnitTest {
             "rafa/SymphonySync",
             GitHubUpdateChecker.normalizeRepoInput("https://github.com/rafa/SymphonySync.git"),
         )
-        assertTrue(GitHubUpdateChecker.isNewerVersion("1.6.0", "1.5.0"))
-        assertFalse(GitHubUpdateChecker.isNewerVersion("1.6.0", "1.6.0"))
-        assertFalse(GitHubUpdateChecker.isNewerVersion("1.4.0", "1.5.0"))
+        assertTrue(GitHubUpdateChecker.isNewerVersion("1.7.0", "1.6.0"))
+        assertFalse(GitHubUpdateChecker.isNewerVersion("1.7.0", "1.7.0"))
+        assertFalse(GitHubUpdateChecker.isNewerVersion("1.5.0", "1.6.0"))
     }
 }
