@@ -46,6 +46,7 @@ data class LivePlaybackState(
     val track: SpotifyTrack? = null,
     val palette: CoverPalette = CoverPalette.Default,
     val liveLedArgb: Int = 0xFF00E5FF.toInt(),
+    val liveBrightnessPercent: Int = 85,
     val spotifyStatusMessage: String? = null,
     val isAuthBusy: Boolean = false,
     val authFeedback: String? = null,
@@ -156,11 +157,11 @@ class SyncEngine(
         bleManager.sendPowerAll(saved.powerOn)
         if (!saved.powerOn) return
 
-        delay(120L)
+        delay(360L)
         bleManager.sendControlPacketsAll { profile ->
             LedProtocol.buildBrightnessPackets(profile, saved.brightness)
         }
-        delay(110L)
+        delay(240L)
 
         val targetColor = when {
             saved.syncEnabled -> if (_playback.value.track != null) _playback.value.liveLedArgb else saved.lastLiveLedArgb
@@ -254,7 +255,8 @@ class SyncEngine(
             pollJob = null
         }
 
-        val shouldRunSmoothSync = saved.syncEnabled && saved.powerOn
+        val shouldRunSmoothSync = saved.powerOn &&
+            (saved.syncEnabled || saved.coverSyncStyle != CoverSyncStyle.SOLID_PRIMARY)
         if (shouldRunSmoothSync && animationJob?.isActive != true) {
             startCoverAnimationLoop()
         } else if (!shouldRunSmoothSync) {
@@ -340,8 +342,8 @@ class SyncEngine(
     }
 
     /**
-     * Unified smooth transition + progressive intensity engine (~6.5 Hz, 155ms pacing
-     * matched cleanly to dual 7B+7E BLE packet writes).
+     * Unified smooth transition + progressive intensity engine (~5.2 Hz, 190ms pacing
+     * aligned with the serialized lockstep 7B+7E BLE dispatcher).
      */
     private fun startCoverAnimationLoop() {
         animationJob?.cancel()
@@ -357,18 +359,27 @@ class SyncEngine(
 
             while (isActive) {
                 val saved = _prefs.value
-                if (!saved.syncEnabled || !saved.powerOn) {
+                if (!saved.powerOn || (!saved.syncEnabled && saved.coverSyncStyle == CoverSyncStyle.SOLID_PRIMARY)) {
                     break
                 }
 
                 val pal = _playback.value.palette
                 val hasTrack = _playback.value.track != null
-                val targetPrimary = if (hasTrack) pal.primaryArgb else saved.lastLiveLedArgb
-                val targetSecondary = pal.secondaryArgb
-                val targetAccent = pal.accentArgb
+                val targetPrimary: Int
+                val targetSecondary: Int
+                val targetAccent: Int
+                if (saved.syncEnabled) {
+                    targetPrimary = if (hasTrack) pal.primaryArgb else saved.lastLiveLedArgb
+                    targetSecondary = pal.secondaryArgb
+                    targetAccent = pal.accentArgb
+                } else {
+                    targetPrimary = saved.manualColorArgb
+                    targetSecondary = shiftHueGentle(saved.manualColorArgb, 55f)
+                    targetAccent = shiftHueGentle(saved.manualColorArgb, -55f)
+                }
 
                 // Progressive easing factor controlled by saved.transitionSpeed (5..100)
-                val easeFraction = 0.06f + (saved.transitionSpeed / 100f) * 0.22f
+                val easeFraction = 0.08f + (saved.transitionSpeed / 100f) * 0.24f
                 smoothedPrimary = easeRgbSmooth(smoothedPrimary, targetPrimary, easeFraction)
                 smoothedSecondary = easeRgbSmooth(smoothedSecondary, targetSecondary, easeFraction)
                 smoothedAccent = easeRgbSmooth(smoothedAccent, targetAccent, easeFraction)
@@ -387,8 +398,7 @@ class SyncEngine(
                 when (saved.coverSyncStyle) {
                     CoverSyncStyle.PRIMARY_BREATHING -> {
                         outPrimary = smoothedPrimary
-                        val depth = if (isPlaying) waveT else 0.75f
-                        outBrightness = maxBrightness * (minFloor + (1f - minFloor) * depth)
+                        outBrightness = maxBrightness * (minFloor + (1f - minFloor) * waveT)
                     }
 
                     CoverSyncStyle.SOLID_PRIMARY -> {
@@ -419,18 +429,15 @@ class SyncEngine(
                         dualSplit = true
                         outPrimary = smoothedPrimary
                         outSecondary = smoothedSecondary
-                        val depth = if (isPlaying) waveT else 0.8f
-                        outBrightness = maxBrightness * (minFloor + (1f - minFloor) * depth)
+                        outBrightness = maxBrightness * (minFloor + (1f - minFloor) * waveT)
                     }
 
                     CoverSyncStyle.HEARTBEAT_GLOW -> {
-                        // Organic double-swell pulse (no harsh spikes or snaps)
                         val mainPulse = ((1.0 - cos(phase * 2.0 * PI)) * 0.5).toFloat()
                         val secondSwell = ((1.0 - cos(((phase * 2f) % 1f) * 2.0 * PI)) * 0.5).toFloat()
                         val envelope = (mainPulse * 0.65f + secondSwell * 0.35f).coerceIn(0f, 1f)
                         outPrimary = AlbumPaletteExtractor.lerpRgb(smoothedPrimary, smoothedAccent, envelope * 0.25f)
-                        val depth = if (isPlaying) envelope else 0.7f
-                        outBrightness = maxBrightness * (minFloor + (1f - minFloor) * depth)
+                        outBrightness = maxBrightness * (minFloor + (1f - minFloor) * envelope)
                     }
 
                     CoverSyncStyle.AURORA_MIX -> {
@@ -442,10 +449,9 @@ class SyncEngine(
                     }
 
                     CoverSyncStyle.SPECTRUM_DRIFT -> {
-                        val driftDeg = (waveT - 0.5f) * 32f
+                        val driftDeg = (waveT - 0.5f) * 36f
                         outPrimary = shiftHueGentle(smoothedPrimary, driftDeg)
-                        val depth = if (isPlaying) waveT else 0.8f
-                        outBrightness = maxBrightness * (minFloor + (1f - minFloor) * depth)
+                        outBrightness = maxBrightness * (minFloor + (1f - minFloor) * waveT)
                     }
 
                     CoverSyncStyle.NIGHT_CRUISE -> {
@@ -456,13 +462,19 @@ class SyncEngine(
                     }
                 }
 
-                _playback.update { it.copy(liveLedArgb = outPrimary) }
+                val outBrightnessInt = outBrightness.roundToInt().coerceIn(5, 100)
+                _playback.update {
+                    it.copy(
+                        liveLedArgb = outPrimary,
+                        liveBrightnessPercent = outBrightnessInt,
+                    )
+                }
 
                 val shouldDispatch = bleState.value.isConnected && (
                     lastSentDualZones != dualSplit ||
                         colorDelta(outPrimary, lastSentPrimary) >= 2 ||
                         (dualSplit && colorDelta(outSecondary, lastSentSecondary) >= 2) ||
-                        abs(outBrightness - lastSentBrightness) >= 1.5f
+                        abs(outBrightness - lastSentBrightness) >= 0.7f
                     )
 
                 if (shouldDispatch) {
@@ -474,7 +486,7 @@ class SyncEngine(
                         primaryArgb = outPrimary,
                         secondaryArgb = outSecondary,
                         dualZoneSplit = dualSplit,
-                        brightnessPercent = outBrightness.roundToInt().coerceIn(5, 100),
+                        brightnessPercent = outBrightnessInt,
                         defaultColorOrder = saved.colorOrder,
                         pureLedCalibration = saved.pureLedCalibration,
                         stripBalancePercent = saved.stripBalancePercent,
@@ -482,9 +494,10 @@ class SyncEngine(
                 }
 
                 val speedFactor = if (saved.coverSyncStyle == CoverSyncStyle.NIGHT_CRUISE) 0.5f else 1f
-                val phaseStep = (0.010f + (saved.transitionSpeed / 100f) * 0.030f) * speedFactor
+                val playPace = if (isPlaying) 1.0f else 0.75f
+                val phaseStep = (0.018f + (saved.transitionSpeed / 100f) * 0.045f) * speedFactor * playPace
                 phase = (phase + phaseStep) % 1f
-                delay(135L)
+                delay(190L)
             }
         }
     }
@@ -733,7 +746,19 @@ class SyncEngine(
     }
 
     fun setCoverSyncStyle(style: CoverSyncStyle) {
-        scope.launch { prefsStore.setCoverSyncStyle(style) }
+        scope.launch {
+            prefsStore.setCoverSyncStyle(style)
+            val saved = _prefs.value.copy(coverSyncStyle = style)
+            if (saved.powerOn && !saved.syncEnabled && style == CoverSyncStyle.SOLID_PRIMARY) {
+                _playback.update {
+                    it.copy(
+                        liveLedArgb = saved.manualColorArgb,
+                        liveBrightnessPercent = saved.brightness,
+                    )
+                }
+                sendColorWithPrefs(saved.manualColorArgb, saved)
+            }
+        }
     }
 
     fun setManualColor(argb: Int) {
@@ -746,10 +771,15 @@ class SyncEngine(
             if (!_prefs.value.powerOn) {
                 prefsStore.setPowerOn(true)
                 bleManager.sendPowerAll(true)
-                delay(180L)
+                delay(360L)
             }
-            _playback.update { it.copy(liveLedArgb = argb) }
-            sendColorWithPrefs(argb, _prefs.value)
+            val updatedSaved = _prefs.value.copy(
+                powerOn = true,
+                manualColorArgb = argb,
+                syncEnabled = false,
+            )
+            _playback.update { it.copy(liveLedArgb = argb, liveBrightnessPercent = updatedSaved.brightness) }
+            sendColorWithPrefs(argb, updatedSaved)
         }
     }
 

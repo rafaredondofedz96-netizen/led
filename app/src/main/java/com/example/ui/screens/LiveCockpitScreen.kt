@@ -243,11 +243,16 @@ private fun HeroSpotifyStage(
             }
 
             // Virtual Symphony LED Strip Live Visualizer
+            val displayBrightness = if (state.prefs.syncEnabled || state.prefs.coverSyncStyle != CoverSyncStyle.SOLID_PRIMARY) {
+                state.playback.liveBrightnessPercent
+            } else {
+                state.prefs.brightness
+            }
             SymphonyLedStripBar(
                 primaryColor = if (state.prefs.syncEnabled) liveColor else Color(state.prefs.manualColorArgb),
                 secondaryColor = if (state.prefs.syncEnabled) secondaryColor else Color(state.prefs.manualColorArgb),
                 isPowerOn = state.prefs.powerOn,
-                brightness = state.prefs.brightness,
+                brightness = displayBrightness,
             )
 
             // Album Cover + Track Metadata

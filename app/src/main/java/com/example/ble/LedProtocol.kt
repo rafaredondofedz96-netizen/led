@@ -66,32 +66,38 @@ object LedProtocol {
 
     /**
      * Returns power wake/off packets.
-     * LEDCAR_01 sends BOTH 0x7B (addressable strips) AND 0x7E (door-box footwell/pocket RGB) frames
-     * because VGETTING / LEDCAR-01 controllers multiplex their two outputs by start-byte envelope.
+     * LEDCAR_01 sends BOTH 0x7B (addressable strips) AND 0x7E (door-box footwell/pocket RGB) frames.
+     * For 0x7E OFF, sends RGB=(0,0,0) + brightness 0 instead of 0x7E 0x04 0x04 0x00 hardware lockout
+     * so door sub-controllers turn completely dark yet ALWAYS turn back on reliably.
      */
     fun buildPowerPackets(profile: ProtocolProfile, on: Boolean): List<ByteArray> {
         val p = if (profile == ProtocolProfile.AUTO) ProtocolProfile.LEDCAR_01 else profile
         val power7B = if (on) {
             listOf(
                 byteArrayOf(0x7B, 0xFF.toByte(), 0x04, 0x03, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xBF.toByte()),
-                byteArrayOf(0x7B, 0xFF.toByte(), 0x04, 0x01, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xBF.toByte()),
             )
         } else {
             listOf(
+                byteArrayOf(0x7B, 0xFF.toByte(), 0x07, 0x00, 0x00, 0x00, 0x00, 0xFF.toByte(), 0xBF.toByte()),
                 byteArrayOf(0x7B, 0xFF.toByte(), 0x04, 0x00, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xBF.toByte()),
-                byteArrayOf(0x7B, 0xFF.toByte(), 0x04, 0x02, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xBF.toByte()),
             )
         }
-        val power7E = if (on) {
-            byteArrayOf(0x7E, 0x04, 0x04, 0xF0.toByte(), 0x00, 0x01, 0xFF.toByte(), 0x00, 0xEF.toByte())
+        val power7EList = if (on) {
+            listOf(
+                byteArrayOf(0x7E, 0x04, 0x04, 0xF0.toByte(), 0x00, 0x01, 0xFF.toByte(), 0x00, 0xEF.toByte()),
+                byteArrayOf(0x7E, 0x04, 0x04, 0x01, 0x00, 0x01, 0xFF.toByte(), 0x00, 0xEF.toByte()),
+            )
         } else {
-            byteArrayOf(0x7E, 0x04, 0x04, 0x00, 0x00, 0x00, 0xFF.toByte(), 0x00, 0xEF.toByte())
+            listOf(
+                byteArrayOf(0x7E, 0x07, 0x05, 0x03, 0x00, 0x00, 0x00, 0x10, 0xEF.toByte()),
+                byteArrayOf(0x7E, 0x04, 0x01, 0x00, 0x01, 0xFF.toByte(), 0xFF.toByte(), 0x00, 0xEF.toByte()),
+            )
         }
 
         return when (p) {
-            ProtocolProfile.LEDCAR_01, ProtocolProfile.AUTO -> power7B + listOf(power7E)
+            ProtocolProfile.LEDCAR_01, ProtocolProfile.AUTO -> power7B + power7EList
             ProtocolProfile.LEDCAR_01_ONLY_7B, ProtocolProfile.LEDCAR_01_ALT -> power7B
-            ProtocolProfile.ELK_LED_LAMP -> listOf(power7E)
+            ProtocolProfile.ELK_LED_LAMP -> power7EList
             ProtocolProfile.BJ_LED -> listOf(
                 if (on) byteArrayOf(0x69, 0x96.toByte(), 0x02, 0x01, 0x01)
                 else byteArrayOf(0x69, 0x96.toByte(), 0x02, 0x01, 0x00)
@@ -108,8 +114,8 @@ object LedProtocol {
     }
 
     /**
-     * Applies LED perceptual gamma + stray channel cleanup + addressable strip diode balance
-     * so 0x7B SPI strips match 0x7E footwells instead of looking pink/cool on reds.
+     * Applies unified LED perceptual gamma + stray channel cleanup + addressable strip diode balance
+     * restricted strictly to red-dominant hues so whites/pastels/greens match 0x7E footwells identically.
      */
     fun mapRgbForStrip(
         argb: Int,
@@ -128,28 +134,32 @@ object LedProtocol {
             val minC = minOf(r, g, b)
             val isNeutralWhite = (maxC - minC) < 28 && maxC > 160
             if (!isNeutralWhite && maxC > 0) {
-                val gamma = if (isAddressableStrip) 2.10 else 1.65
+                val gamma = 1.80
                 r = calibrateChannel(r, maxC, gamma)
                 g = calibrateChannel(g, maxC, gamma)
                 b = calibrateChannel(b, maxC, gamma)
             }
         }
 
-        // Addressable SPI strips (0x7B) emit stronger blue/green than 12V footwells (0x7E),
-        // which can turn warm/crimson reds pink unless minor blue/green mix is balanced relative to red.
+        // Only apply anti-pink diode balance on genuinely saturated RED/CRIMSON hues where R strongly
+        // dominates BOTH G and B. Never alter whites, creams, yellows, greens, cyans, or blues.
         if (isAddressableStrip && stripBalancePercent > 0 && r > 0) {
-            val bal = (stripBalancePercent.coerceIn(0, 100)) / 100f
-            if (r > b) {
-                val ratioB = b.toFloat() / r.toFloat()
-                if (ratioB < 0.72f) {
-                    val bAtten = (1f - (bal * 0.78f)).coerceIn(0.15f, 1f)
-                    b = (b * bAtten).roundToInt().coerceIn(0, 255)
-                    if (b < (r * 0.14f * bal).roundToInt()) b = 0
+            val maxC = maxOf(r, g, b)
+            val minC = minOf(r, g, b)
+            val isRedDominantHue = r == maxC &&
+                (maxC - minC) >= (maxC * 0.38f).roundToInt() &&
+                r >= (g * 1.45f).roundToInt() &&
+                r >= (b * 1.45f).roundToInt()
+            if (isRedDominantHue) {
+                val bal = (stripBalancePercent.coerceIn(0, 100)) / 100f
+                val bAtten = (1f - (bal * 0.78f)).coerceIn(0.15f, 1f)
+                b = (b * bAtten).roundToInt().coerceIn(0, 255)
+                if (b < (r * 0.14f * bal).roundToInt()) b = 0
+
+                if (r > g * 2) {
+                    val gAtten = (1f - (bal * 0.45f)).coerceIn(0.45f, 1f)
+                    g = (g * gAtten).roundToInt().coerceIn(0, 255)
                 }
-            }
-            if (r > g * 2) {
-                val gAtten = (1f - (bal * 0.45f)).coerceIn(0.45f, 1f)
-                g = (g * gAtten).roundToInt().coerceIn(0, 255)
             }
         }
 

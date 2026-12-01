@@ -46,20 +46,27 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `ledcar 01 power packets send 7B and 7E wake and off frames`() {
+    fun `ledcar 01 power packets send 7B and non-locking 7E wake and off frames`() {
         val onPackets = LedProtocol.buildPowerPackets(ProtocolProfile.LEDCAR_01, on = true)
         val offPackets = LedProtocol.buildPowerPackets(ProtocolProfile.LEDCAR_01, on = false)
         assertEquals(3, onPackets.size)
-        assertEquals(0x03.toByte(), onPackets[0][3])
-        assertEquals(0x01.toByte(), onPackets[1][3])
+        assertEquals(0x03.toByte(), onPackets[0][3]) // 7B ON
+        assertEquals(0x7E.toByte(), onPackets[1][0])
+        assertEquals(0xF0.toByte(), onPackets[1][3]) // 7E wake F0
         assertEquals(0x7E.toByte(), onPackets[2][0])
-        assertEquals(0xF0.toByte(), onPackets[2][3])
+        assertEquals(0x01.toByte(), onPackets[2][3]) // 7E wake 01
 
-        assertEquals(3, offPackets.size)
-        assertEquals(0x00.toByte(), offPackets[0][3])
-        assertEquals(0x02.toByte(), offPackets[1][3])
+        assertEquals(4, offPackets.size)
+        assertEquals(0x7B.toByte(), offPackets[0][0])
+        assertEquals(0x07.toByte(), offPackets[0][2]) // 7B black
+        assertEquals(0x7B.toByte(), offPackets[1][0])
+        assertEquals(0x00.toByte(), offPackets[1][3]) // 7B off
         assertEquals(0x7E.toByte(), offPackets[2][0])
-        assertEquals(0x00.toByte(), offPackets[2][3])
+        assertEquals(0x07.toByte(), offPackets[2][1]) // 7E black (RGB=0,0,0), never 0x04 0x04 0x00 lockout
+        assertEquals(0x05.toByte(), offPackets[2][2])
+        assertEquals(0, offPackets[2][4].toInt())
+        assertEquals(0, offPackets[2][5].toInt())
+        assertEquals(0, offPackets[2][6].toInt())
     }
 
     @Test
@@ -161,7 +168,35 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `strip diode balance reduces pink blue bleed on 7B red while preserving pure blue`() {
+    fun `strip diode balance preserves identical white and green between 7B and 7E while trimming crimson blue bleed`() {
+        // Warm white / cream must match identically on 7B strips and 7E footwells (never turn yellow/orange)
+        val warmWhitePackets = LedProtocol.buildColorPackets(
+            profile = ProtocolProfile.LEDCAR_01,
+            stripArgb = 0xFFDCD2B4.toInt(),
+            footwellArgb = 0xFFDCD2B4.toInt(),
+            brightnessPercent = 100,
+            colorOrder = ColorOrder.RGB,
+            pureLedCalibration = true,
+            stripBalancePercent = 65,
+        )
+        assertEquals(warmWhitePackets[0][3], warmWhitePackets[1][4])
+        assertEquals(warmWhitePackets[0][4], warmWhitePackets[1][5])
+        assertEquals(warmWhitePackets[0][5], warmWhitePackets[1][6])
+
+        // Greenish tones must also match identically on 7B strips and 7E footwells
+        val greenPackets = LedProtocol.buildColorPackets(
+            profile = ProtocolProfile.LEDCAR_01,
+            stripArgb = 0xFF40D050.toInt(),
+            footwellArgb = 0xFF40D050.toInt(),
+            brightnessPercent = 100,
+            colorOrder = ColorOrder.RGB,
+            pureLedCalibration = true,
+            stripBalancePercent = 65,
+        )
+        assertEquals(greenPackets[0][3], greenPackets[1][4])
+        assertEquals(greenPackets[0][4], greenPackets[1][5])
+        assertEquals(greenPackets[0][5], greenPackets[1][6])
+
         // Warm crimson/coral-red that tends to look pink on 0x7B SPI strips
         val crimsonPackets = LedProtocol.buildColorPackets(
             profile = ProtocolProfile.LEDCAR_01,
@@ -198,8 +233,8 @@ class ExampleUnitTest {
             "rafa/SymphonySync",
             GitHubUpdateChecker.normalizeRepoInput("https://github.com/rafa/SymphonySync.git"),
         )
-        assertTrue(GitHubUpdateChecker.isNewerVersion("1.7.0", "1.6.0"))
-        assertFalse(GitHubUpdateChecker.isNewerVersion("1.7.0", "1.7.0"))
-        assertFalse(GitHubUpdateChecker.isNewerVersion("1.5.0", "1.6.0"))
+        assertTrue(GitHubUpdateChecker.isNewerVersion("1.8.0", "1.7.0"))
+        assertFalse(GitHubUpdateChecker.isNewerVersion("1.8.0", "1.8.0"))
+        assertFalse(GitHubUpdateChecker.isNewerVersion("1.6.0", "1.7.0"))
     }
 }

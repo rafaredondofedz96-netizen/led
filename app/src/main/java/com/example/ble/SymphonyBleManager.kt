@@ -17,6 +17,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,6 +30,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
 enum class BleConnectionStatus {
@@ -118,9 +122,7 @@ class SymphonyBleManager(private val context: Context) {
         var activeCharUuid: String? = null,
         var lastTxHex: String? = null,
         var lastColorPackets: List<ByteArray>? = null,
-        val controlChannel: Channel<ByteArray> = Channel(capacity = 16),
-        val colorChannel: Channel<List<ByteArray>> = Channel(capacity = Channel.CONFLATED),
-        var writerJob: Job? = null,
+        @Volatile var pendingWrite: CompletableDeferred<Boolean>? = null,
         var connectTimeoutJob: Job? = null,
     )
 
@@ -129,7 +131,15 @@ class SymphonyBleManager(private val context: Context) {
     private val deviceProfileOverrides = ConcurrentHashMap<String, ProtocolProfile>()
     private val deviceColorOrderOverrides = ConcurrentHashMap<String, ColorOrder>()
 
+    private val gattWriteMutex = Mutex()
+    private val controlChannel = Channel<Pair<String, ByteArray>>(capacity = 64)
+    private val liveBatchChannel = Channel<List<Pair<String, List<ByteArray>>>>(capacity = Channel.CONFLATED)
+    private var dispatchJob: Job? = null
     private var scanJob: Job? = null
+
+    init {
+        startDispatchLoop()
+    }
 
     // Prioritize 0xFFE1 first for LEDCAR-01 / VGETTING / LED LAMP controllers
     private val preferredCharPrefixes = listOf(
@@ -434,8 +444,8 @@ class SymphonyBleManager(private val context: Context) {
         val node = nodes.remove(address) ?: return
         node.connectTimeoutJob?.cancel()
         node.connectTimeoutJob = null
-        node.writerJob?.cancel()
-        node.writerJob = null
+        node.pendingWrite?.complete(false)
+        node.pendingWrite = null
         node.writeChar = null
         node.lastColorPackets = null
         val oldGatt = node.gatt
@@ -560,66 +570,102 @@ class SymphonyBleManager(private val context: Context) {
             node.activeCharUuid = uuidStr
             node.detectedProfile = LedProtocol.detectProfile(node.name, uuidStr)
             node.status = BleConnectionStatus.CONNECTED
-            runCatching {
-                if (hasBleConnectPermission()) {
-                    g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
-                }
-            }
-            startNodeWriterLoop(node)
             _state.update { it.copy(statusMessage = null) }
             publishNodesState()
         }
+
+        override fun onCharacteristicWrite(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int,
+        ) {
+            val node = nodes[address] ?: return
+            if (node.gatt !== g) return
+            node.pendingWrite?.complete(status == BluetoothGatt.GATT_SUCCESS)
+        }
     }
 
-    private fun startNodeWriterLoop(node: BleNode) {
-        node.writerJob?.cancel()
-        node.writerJob = scope.launch {
-            while (isActive && node.status == BleConnectionStatus.CONNECTED) {
-                val ctrl = node.controlChannel.tryReceive().getOrNull()
+    /**
+     * Global serialized lockstep BLE dispatcher:
+     * 1) Never fires concurrent GATT writes across controllers (prevents TS10 BLE stack drops).
+     * 2) Sends 0x7B strips to all controllers first, waits 58ms for LEDCAR-01 SPI/UART settle
+     *    (prevents half-split strips & random color flashes), then sends 0x7E footwells to all.
+     */
+    private fun startDispatchLoop() {
+        dispatchJob?.cancel()
+        dispatchJob = scope.launch {
+            while (isActive) {
+                val ctrl = controlChannel.tryReceive().getOrNull()
                 if (ctrl != null) {
-                    writeBytesToNode(node, ctrl)
-                    delay(80L)
+                    val (addr, bytes) = ctrl
+                    val node = nodes[addr]
+                    if (node != null && node.status == BleConnectionStatus.CONNECTED) {
+                        writeBytesSerialized(node, bytes)
+                        delay(85L)
+                    }
                     continue
                 }
-                val colorBatch = node.colorChannel.tryReceive().getOrNull()
-                if (colorBatch != null) {
-                    colorBatch.forEachIndexed { idx, pkt ->
-                        if (!isActive || node.status != BleConnectionStatus.CONNECTED) return@forEachIndexed
-                        writeBytesToNode(node, pkt)
-                        if (idx < colorBatch.lastIndex) {
-                            // Tight 18ms spacing between 7B strips and 7E footwells so they change simultaneously
-                            delay(18L)
+
+                val batch = liveBatchChannel.tryReceive().getOrNull()
+                if (batch != null && batch.isNotEmpty()) {
+                    // Phase 1: Primary frame (0x7B strips / single-frame devices) across all controllers
+                    var sentPrimaryCount = 0
+                    for ((addr, pkts) in batch) {
+                        if (!isActive || pkts.isEmpty()) continue
+                        val node = nodes[addr] ?: continue
+                        if (node.status != BleConnectionStatus.CONNECTED) continue
+                        if (sentPrimaryCount > 0) delay(22L)
+                        writeBytesSerialized(node, pkts[0])
+                        sentPrimaryCount++
+                    }
+
+                    // Phase 2: Footwell frame (0x7E) after safe 58ms SPI/UART settle
+                    val hasFootwellFrames = batch.any { it.second.size > 1 }
+                    if (hasFootwellFrames) {
+                        delay(58L)
+                        var sentFootwellCount = 0
+                        for ((addr, pkts) in batch) {
+                            if (!isActive || pkts.size <= 1) continue
+                            val node = nodes[addr] ?: continue
+                            if (node.status != BleConnectionStatus.CONNECTED) continue
+                            if (sentFootwellCount > 0) delay(22L)
+                            writeBytesSerialized(node, pkts[1])
+                            sentFootwellCount++
                         }
                     }
-                    // Cooldown after the pair keeps MCU packet rate safe (~7 updates/s max)
-                    delay(122L)
+
+                    // Settle cooldown before next animation frame
+                    delay(95L)
                     continue
                 }
-                delay(6L)
+
+                delay(12L)
             }
         }
     }
 
     fun sendPowerAll(on: Boolean) {
-        nodes.values.forEach { node ->
-            if (node.status == BleConnectionStatus.CONNECTED) {
+        nodes.values
+            .filter { it.status == BleConnectionStatus.CONNECTED }
+            .sortedBy { it.address }
+            .forEach { node ->
                 val profile = effectiveProfileFor(node)
                 node.lastColorPackets = null
                 LedProtocol.buildPowerPackets(profile, on).forEach { pkt ->
-                    node.controlChannel.trySend(pkt)
+                    controlChannel.trySend(node.address to pkt)
                 }
             }
-        }
     }
 
     fun sendControlPacketsAll(buildForProfile: (ProtocolProfile) -> List<ByteArray>) {
-        nodes.values.forEach { node ->
-            if (node.status == BleConnectionStatus.CONNECTED) {
+        nodes.values
+            .filter { it.status == BleConnectionStatus.CONNECTED }
+            .sortedBy { it.address }
+            .forEach { node ->
                 buildForProfile(effectiveProfileFor(node)).forEach { pkt ->
-                    node.controlChannel.trySend(pkt)
+                    controlChannel.trySend(node.address to pkt)
                 }
             }
-        }
     }
 
     fun sendLiveColorAll(
@@ -652,6 +698,10 @@ class SymphonyBleManager(private val context: Context) {
         val connectedNodes = nodes.values
             .filter { it.status == BleConnectionStatus.CONNECTED }
             .sortedBy { it.address }
+        if (connectedNodes.isEmpty()) return
+
+        val batch = mutableListOf<Pair<String, List<ByteArray>>>()
+        var anyChanged = false
 
         connectedNodes.forEachIndexed { idx, node ->
             val stripArgb = if (dualZoneSplit && connectedNodes.size > 1 && idx % 2 == 1) {
@@ -674,10 +724,15 @@ class SymphonyBleManager(private val context: Context) {
                 stripBalancePercent = stripBalancePercent,
             )
             val prev = node.lastColorPackets
-            if (prev != null && packetListsEqual(prev, packets)) return@forEachIndexed
-            node.lastColorPackets = packets
-            node.colorChannel.trySend(packets)
+            if (prev == null || !packetListsEqual(prev, packets)) {
+                anyChanged = true
+            }
+            batch.add(node.address to packets)
         }
+
+        if (!anyChanged) return
+        batch.forEach { (addr, pkts) -> nodes[addr]?.lastColorPackets = pkts }
+        liveBatchChannel.trySend(batch)
     }
 
     private fun packetListsEqual(a: List<ByteArray>, b: List<ByteArray>): Boolean {
@@ -699,8 +754,8 @@ class SymphonyBleManager(private val context: Context) {
         val profile = effectiveProfileFor(node)
         val order = effectiveColorOrderFor(node, defaultColorOrder)
         node.lastColorPackets = null
-        LedProtocol.buildPowerPackets(profile, true).forEach { node.controlChannel.trySend(it) }
-        LedProtocol.buildBrightnessPackets(profile, 100).forEach { node.controlChannel.trySend(it) }
+        LedProtocol.buildPowerPackets(profile, true).forEach { controlChannel.trySend(address to it) }
+        LedProtocol.buildBrightnessPackets(profile, 100).forEach { controlChannel.trySend(address to it) }
         LedProtocol.buildColorPackets(
             profile = profile,
             stripArgb = 0xFF00E5FF.toInt(),
@@ -709,56 +764,68 @@ class SymphonyBleManager(private val context: Context) {
             colorOrder = order,
             pureLedCalibration = pureLedCalibration,
             stripBalancePercent = stripBalancePercent,
-        ).forEach { node.controlChannel.trySend(it) }
+        ).forEach { controlChannel.trySend(address to it) }
     }
 
     @SuppressLint("MissingPermission")
-    private fun writeBytesToNode(node: BleNode, bytes: ByteArray) {
-        val currentGatt = node.gatt ?: return
-        val char = node.writeChar ?: return
-        if (!hasBleConnectPermission()) return
+    private suspend fun writeBytesSerialized(node: BleNode, bytes: ByteArray) {
+        gattWriteMutex.withLock {
+            val currentGatt = node.gatt ?: return
+            val char = node.writeChar ?: return
+            if (!hasBleConnectPermission()) return
 
-        val writeType =
-            if ((char.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
-                BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            val writeType =
+                if ((char.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
+                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                } else {
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                }
+
+            val deferred = CompletableDeferred<Boolean>()
+            node.pendingWrite = deferred
+
+            val start = SystemClock.elapsedRealtime()
+            val queued = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    currentGatt.writeCharacteristic(char, bytes, writeType) ==
+                        android.bluetooth.BluetoothStatusCodes.SUCCESS
+                } else {
+                    @Suppress("DEPRECATION")
+                    char.writeType = writeType
+                    @Suppress("DEPRECATION")
+                    char.value = bytes
+                    @Suppress("DEPRECATION")
+                    currentGatt.writeCharacteristic(char)
+                }
+            }.getOrDefault(false)
+
+            if (queued) {
+                val timeoutMs = if (writeType == BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) 140L else 55L
+                withTimeoutOrNull(timeoutMs) { deferred.await() }
+                node.pendingWrite = null
+
+                val hex = LedProtocol.toHexString(bytes)
+                node.lastTxHex = hex
+                val elapsed = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
+                _state.update { state ->
+                    val updatedMap = state.devicesByAddress[node.address]?.let { existing ->
+                        state.devicesByAddress + (node.address to existing.copy(lastTxHex = hex))
+                    } ?: state.devicesByAddress
+                    state.copy(
+                        devicesByAddress = updatedMap,
+                        lastTxHex = hex,
+                        lastWriteLatencyMs = elapsed,
+                    )
+                }
             } else {
-                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            }
-
-        val start = SystemClock.elapsedRealtime()
-        val ok = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                currentGatt.writeCharacteristic(char, bytes, writeType) ==
-                    android.bluetooth.BluetoothStatusCodes.SUCCESS
-            } else {
-                @Suppress("DEPRECATION")
-                char.writeType = writeType
-                @Suppress("DEPRECATION")
-                char.value = bytes
-                @Suppress("DEPRECATION")
-                currentGatt.writeCharacteristic(char)
-            }
-        }.getOrDefault(false)
-
-        if (ok) {
-            val hex = LedProtocol.toHexString(bytes)
-            node.lastTxHex = hex
-            val elapsed = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
-            _state.update { state ->
-                val updatedMap = state.devicesByAddress[node.address]?.let { existing ->
-                    state.devicesByAddress + (node.address to existing.copy(lastTxHex = hex))
-                } ?: state.devicesByAddress
-                state.copy(
-                    devicesByAddress = updatedMap,
-                    lastTxHex = hex,
-                    lastWriteLatencyMs = elapsed,
-                )
+                node.pendingWrite = null
             }
         }
     }
 
     fun shutdown() {
         stopScan()
+        dispatchJob?.cancel()
         nodes.keys.toList().forEach { closeNodeInternal(it) }
     }
 }
