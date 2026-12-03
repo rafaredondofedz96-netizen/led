@@ -44,12 +44,19 @@ class SymphonyApp : Application() {
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
-            addAction(Intent.ACTION_USER_PRESENT)
             addAction(Intent.ACTION_POWER_CONNECTED)
             addAction("com.ts.main.action.ACC_ON")
+            addAction("com.ts.main.action.ACC_OFF")
             addAction("android.intent.action.ACC_ON")
+            addAction("android.intent.action.ACC_OFF")
             addAction("com.fyt.boot.ACCON")
+            addAction("com.fyt.boot.ACCOFF")
             addAction("com.qf.action.ACC_ON")
+            addAction("com.qf.action.ACC_OFF")
+            addAction("com.syu.ms.ACC_ON")
+            addAction("com.syu.ms.ACC_OFF")
+            addAction("com.xyauto.broadcast.ACC_ON")
+            addAction("com.tw.acc.on")
         }
         runCatching {
             ContextCompat.registerReceiver(

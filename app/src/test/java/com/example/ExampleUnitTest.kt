@@ -4,6 +4,7 @@ import com.example.ble.ColorOrder
 import com.example.ble.LedProtocol
 import com.example.ble.ProtocolProfile
 import com.example.data.CoverSyncStyle
+import com.example.spotify.AlbumPaletteExtractor
 import com.example.update.GitHubUpdateChecker
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -156,15 +157,69 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `saved app prefs defaults and strip balance are configured`() {
+    fun `saved app prefs defaults and auto minimize are configured`() {
         val defaults = com.example.data.SavedAppPrefs()
         assertTrue(defaults.autoConnectBle)
         assertTrue(defaults.autoOpenOnCarStart)
+        assertTrue(defaults.autoMinimizeAfterCarConnect)
         assertTrue(defaults.autoEnableBluetooth)
         assertFalse(defaults.manualEffectActive)
         assertEquals(65, defaults.stripBalancePercent)
         assertEquals(CoverSyncStyle.PRIMARY_BREATHING, defaults.coverSyncStyle)
         assertTrue(CoverSyncStyle.entries.size >= 9)
+    }
+
+    @Test
+    fun `ledcar and elk packets never emit 7B 7E BF EF markers inside rgb payload`() {
+        val sentinelArgb = (0xFF shl 24) or (0x7B shl 16) or (0xBF shl 8) or 0xEF
+        val packets = LedProtocol.buildColorPackets(
+            profile = ProtocolProfile.LEDCAR_01,
+            stripArgb = sentinelArgb,
+            footwellArgb = sentinelArgb,
+            brightnessPercent = 100,
+            colorOrder = ColorOrder.RGB,
+            pureLedCalibration = false,
+            stripBalancePercent = 0,
+        )
+        val forbidden = setOf(0x7B, 0x7E, 0xBF, 0xEF)
+        for (idx in 3..5) {
+            assertFalse(forbidden.contains(packets[0][idx].toInt() and 0xFF))
+        }
+        for (idx in 4..6) {
+            assertFalse(forbidden.contains(packets[1][idx].toInt() and 0xFF))
+        }
+    }
+
+    @Test
+    fun `album palette extractor keeps dominant cover tones and ignores tiny accent stickers`() {
+        val w = 40
+        val h = 40
+        val pixels = IntArray(w * h)
+
+        // 97% neutral light-grey cover + 3% tiny red badge
+        for (i in pixels.indices) {
+            pixels[i] = 0xFFD8D8DC.toInt()
+        }
+        for (i in 0 until 45) {
+            pixels[i] = 0xFFFF1020.toInt()
+        }
+        val neutralCover = AlbumPaletteExtractor.extractFromPixels(pixels, w, h)
+        val pR = (neutralCover.primaryArgb shr 16) and 0xFF
+        val pG = (neutralCover.primaryArgb shr 8) and 0xFF
+        val pB = neutralCover.primaryArgb and 0xFF
+        assertTrue("Neutral cover should not jump to saturated red ($pR,$pG,$pB)", pB > 170 && pG > 170)
+
+        // 70% royal blue + 30% warm coral-orange
+        for (i in pixels.indices) {
+            pixels[i] = if (i < (pixels.size * 0.70f).toInt()) 0xFF1A4FD6.toInt() else 0xFFFF7A33.toInt()
+        }
+        val dualCover = AlbumPaletteExtractor.extractFromPixels(pixels, w, h)
+        val bluePrimaryB = dualCover.primaryArgb and 0xFF
+        val bluePrimaryR = (dualCover.primaryArgb shr 16) and 0xFF
+        assertTrue("Primary should stay blue-dominant ($bluePrimaryR vs $bluePrimaryB)", bluePrimaryB > bluePrimaryR + 80)
+        val secR = (dualCover.secondaryArgb shr 16) and 0xFF
+        val secB = dualCover.secondaryArgb and 0xFF
+        assertTrue("Secondary should pick orange-coral ($secR vs $secB)", secR > secB + 80)
     }
 
     @Test
@@ -233,8 +288,8 @@ class ExampleUnitTest {
             "rafa/SymphonySync",
             GitHubUpdateChecker.normalizeRepoInput("https://github.com/rafa/SymphonySync.git"),
         )
-        assertTrue(GitHubUpdateChecker.isNewerVersion("1.8.0", "1.7.0"))
-        assertFalse(GitHubUpdateChecker.isNewerVersion("1.8.0", "1.8.0"))
-        assertFalse(GitHubUpdateChecker.isNewerVersion("1.6.0", "1.7.0"))
+        assertTrue(GitHubUpdateChecker.isNewerVersion("1.9.0", "1.8.0"))
+        assertFalse(GitHubUpdateChecker.isNewerVersion("1.9.0", "1.9.0"))
+        assertFalse(GitHubUpdateChecker.isNewerVersion("1.7.0", "1.8.0"))
     }
 }

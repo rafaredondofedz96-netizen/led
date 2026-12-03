@@ -75,6 +75,7 @@ class SyncEngine(
     private var pollJob: Job? = null
     private var animationJob: Job? = null
     private var reconnectJob: Job? = null
+    private var retryLaunchJob: Job? = null
     private var lastTrackKey: String? = null
     private var lastCoverUrl: String? = null
     private var autoConnectAttempted = false
@@ -86,6 +87,9 @@ class SyncEngine(
 
     @Volatile
     private var wasBluetoothOff: Boolean = false
+
+    @Volatile
+    private var autoOpenHandledForCurrentWake: Boolean = false
 
     @Volatile
     private var lastScreenOffElapsedMs: Long = 0L
@@ -157,11 +161,11 @@ class SyncEngine(
         bleManager.sendPowerAll(saved.powerOn)
         if (!saved.powerOn) return
 
-        delay(360L)
+        delay(380L)
         bleManager.sendControlPacketsAll { profile ->
             LedProtocol.buildBrightnessPackets(profile, saved.brightness)
         }
-        delay(240L)
+        delay(260L)
 
         val targetColor = when {
             saved.syncEnabled -> if (_playback.value.track != null) _playback.value.liveLedArgb else saved.lastLiveLedArgb
@@ -472,9 +476,9 @@ class SyncEngine(
 
                 val shouldDispatch = bleState.value.isConnected && (
                     lastSentDualZones != dualSplit ||
-                        colorDelta(outPrimary, lastSentPrimary) >= 2 ||
-                        (dualSplit && colorDelta(outSecondary, lastSentSecondary) >= 2) ||
-                        abs(outBrightness - lastSentBrightness) >= 0.7f
+                        colorDelta(outPrimary, lastSentPrimary) >= 5 ||
+                        (dualSplit && colorDelta(outSecondary, lastSentSecondary) >= 5) ||
+                        abs(outBrightness - lastSentBrightness) >= 1.8f
                     )
 
                 if (shouldDispatch) {
@@ -495,9 +499,9 @@ class SyncEngine(
 
                 val speedFactor = if (saved.coverSyncStyle == CoverSyncStyle.NIGHT_CRUISE) 0.5f else 1f
                 val playPace = if (isPlaying) 1.0f else 0.75f
-                val phaseStep = (0.018f + (saved.transitionSpeed / 100f) * 0.045f) * speedFactor * playPace
+                val phaseStep = (0.024f + (saved.transitionSpeed / 100f) * 0.056f) * speedFactor * playPace
                 phase = (phase + phaseStep) % 1f
-                delay(190L)
+                delay(260L)
             }
         }
     }
@@ -542,41 +546,55 @@ class SyncEngine(
 
     fun setActivityVisible(visible: Boolean) {
         isActivityVisible = visible
+        if (visible) {
+            autoOpenHandledForCurrentWake = true
+            retryLaunchJob?.cancel()
+            retryLaunchJob = null
+        }
     }
 
     fun onScreenOff() {
         lastScreenOffElapsedMs = SystemClock.elapsedRealtime()
     }
 
+    fun onCarAccOff() {
+        lastScreenOffElapsedMs = SystemClock.elapsedRealtime()
+        autoOpenHandledForCurrentWake = false
+        retryLaunchJob?.cancel()
+        retryLaunchJob = null
+    }
+
     fun onBluetoothAdapterStateChanged(btState: Int) {
         when (btState) {
             BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> {
                 wasBluetoothOff = true
+                autoOpenHandledForCurrentWake = false
                 bleManager.handleBluetoothAdapterStateChanged(false)
             }
 
             BluetoothAdapter.STATE_ON -> {
                 bleManager.handleBluetoothAdapterStateChanged(true)
-                val wokeFromSleep = wasBluetoothOff || !isActivityVisible
+                val wokeFromBtSleep = wasBluetoothOff && !autoOpenHandledForCurrentWake
                 wasBluetoothOff = false
                 onCarStartedEvent(
-                    triggerOpenUi = wokeFromSleep,
+                    triggerOpenUi = wokeFromBtSleep,
                     reason = "bluetooth_on",
                 )
             }
         }
     }
 
-    fun onScreenOrUserWake(isUserPresent: Boolean, onComplete: (() -> Unit)? = null) {
+    fun onScreenOrUserWake(onComplete: (() -> Unit)? = null) {
         val sleptLongEnough = lastScreenOffElapsedMs > 0L &&
-            (SystemClock.elapsedRealtime() - lastScreenOffElapsedMs) >= 15_000L
+            (SystemClock.elapsedRealtime() - lastScreenOffElapsedMs) >= 90_000L
         if (sleptLongEnough) {
             lastScreenOffElapsedMs = 0L
+            autoOpenHandledForCurrentWake = false
         }
-        val shouldOpen = !isActivityVisible && (sleptLongEnough || isUserPresent || !bleState.value.isConnected)
+        val shouldOpen = sleptLongEnough && !isActivityVisible && !autoOpenHandledForCurrentWake
         onCarStartedEvent(
             triggerOpenUi = shouldOpen,
-            reason = if (isUserPresent) "user_present" else "screen_on",
+            reason = "screen_on",
             onComplete = onComplete,
         )
     }
@@ -588,11 +606,24 @@ class SyncEngine(
     ) {
         scope.launch {
             try {
+                val isBootOrAccAction = reason.contains("BOOT", ignoreCase = true) ||
+                    reason.contains("ACC", ignoreCase = true) ||
+                    reason.contains("POWERON", ignoreCase = true)
+                if (isBootOrAccAction) {
+                    autoOpenHandledForCurrentWake = false
+                }
+
                 val saved = prefsStore.getSnapshot()
                 _prefs.value = saved
                 bleManager.setSelectedProfile(ProtocolProfile.fromId(saved.protocolId))
                 bleManager.setDeviceOverrides(saved.deviceProfiles, saved.deviceColorOrders)
                 bleManager.refreshAdapterState()
+
+                // Start ForegroundService first so TS10 keeps BLE alive & permits activity launch cleanly
+                syncForegroundServiceState(
+                    savedOverride = saved,
+                    forceKeepAliveForAutoConnect = saved.autoConnectBle && saved.savedBleDevices.isNotEmpty(),
+                )
 
                 if (saved.autoEnableBluetooth && !bleState.value.isBluetoothEnabled) {
                     bleManager.tryAutoEnableBluetooth()
@@ -605,14 +636,13 @@ class SyncEngine(
                     _playback.update { it.copy(liveLedArgb = restoredArgb) }
                 }
 
-                if (triggerOpenUi && saved.autoOpenOnCarStart) {
-                    launchMainActivityForCarStart()
+                if (triggerOpenUi && saved.autoOpenOnCarStart && !autoOpenHandledForCurrentWake) {
+                    if (isBootOrAccAction) {
+                        // Brief delay so TS10 home launcher finishes initial boot before we open over it
+                        delay(1400L)
+                    }
+                    launchMainActivityForCarStart(retryIfCovered = isBootOrAccAction)
                 }
-
-                syncForegroundServiceState(
-                    savedOverride = saved,
-                    forceKeepAliveForAutoConnect = saved.autoConnectBle && saved.savedBleDevices.isNotEmpty(),
-                )
 
                 if (saved.autoConnectBle &&
                     saved.savedBleDevices.isNotEmpty() &&
@@ -630,11 +660,12 @@ class SyncEngine(
         }
     }
 
-    private fun launchMainActivityForCarStart() {
+    private fun launchMainActivityForCarStart(retryIfCovered: Boolean = false) {
         val now = SystemClock.elapsedRealtime()
-        if (isActivityVisible) return
-        if (now - lastAutoLaunchElapsedMs < 15_000L) return
+        if (isActivityVisible || autoOpenHandledForCurrentWake) return
+        if (now - lastAutoLaunchElapsedMs < 25_000L) return
         lastAutoLaunchElapsedMs = now
+        autoOpenHandledForCurrentWake = true
 
         val launchIntent = Intent(appContext, MainActivity::class.java).apply {
             addFlags(
@@ -646,6 +677,16 @@ class SyncEngine(
         }
         runCatching {
             appContext.startActivity(launchIntent)
+        }
+
+        if (retryIfCovered) {
+            retryLaunchJob?.cancel()
+            retryLaunchJob = scope.launch {
+                delay(2400L)
+                if (!isActivityVisible) {
+                    runCatching { appContext.startActivity(launchIntent) }
+                }
+            }
         }
     }
 
@@ -853,6 +894,10 @@ class SyncEngine(
 
     fun setAutoOpenOnCarStart(enabled: Boolean) {
         scope.launch { prefsStore.setAutoOpenOnCarStart(enabled) }
+    }
+
+    fun setAutoMinimizeAfterCarConnect(enabled: Boolean) {
+        scope.launch { prefsStore.setAutoMinimizeAfterCarConnect(enabled) }
     }
 
     fun setAutoEnableBluetooth(enabled: Boolean) {

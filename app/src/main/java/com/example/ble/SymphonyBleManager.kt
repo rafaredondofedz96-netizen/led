@@ -587,9 +587,10 @@ class SymphonyBleManager(private val context: Context) {
 
     /**
      * Global serialized lockstep BLE dispatcher:
-     * 1) Never fires concurrent GATT writes across controllers (prevents TS10 BLE stack drops).
-     * 2) Sends 0x7B strips to all controllers first, waits 58ms for LEDCAR-01 SPI/UART settle
-     *    (prevents half-split strips & random color flashes), then sends 0x7E footwells to all.
+     * 1) Never fires concurrent GATT writes across controllers (48ms gap matches BALANCED BLE interval).
+     * 2) Sends 0x7B strips to all controllers first, waits 95ms for LEDCAR-01 SPI/RF door-bridge
+     *    settle (eliminates half-split strips & random flashes), then sends 0x7E footwells to all.
+     * 3) Drains stale live frames whenever a power/brightness control command is queued.
      */
     private fun startDispatchLoop() {
         dispatchJob?.cancel()
@@ -597,11 +598,12 @@ class SymphonyBleManager(private val context: Context) {
             while (isActive) {
                 val ctrl = controlChannel.tryReceive().getOrNull()
                 if (ctrl != null) {
+                    liveBatchChannel.tryReceive()
                     val (addr, bytes) = ctrl
                     val node = nodes[addr]
                     if (node != null && node.status == BleConnectionStatus.CONNECTED) {
                         writeBytesSerialized(node, bytes)
-                        delay(85L)
+                        delay(110L)
                     }
                     continue
                 }
@@ -614,32 +616,32 @@ class SymphonyBleManager(private val context: Context) {
                         if (!isActive || pkts.isEmpty()) continue
                         val node = nodes[addr] ?: continue
                         if (node.status != BleConnectionStatus.CONNECTED) continue
-                        if (sentPrimaryCount > 0) delay(22L)
+                        if (sentPrimaryCount > 0) delay(48L)
                         writeBytesSerialized(node, pkts[0])
                         sentPrimaryCount++
                     }
 
-                    // Phase 2: Footwell frame (0x7E) after safe 58ms SPI/UART settle
+                    // Phase 2: Footwell frame (0x7E) after full SPI bit-bang & RF relay settle
                     val hasFootwellFrames = batch.any { it.second.size > 1 }
                     if (hasFootwellFrames) {
-                        delay(58L)
+                        delay(95L)
                         var sentFootwellCount = 0
                         for ((addr, pkts) in batch) {
                             if (!isActive || pkts.size <= 1) continue
                             val node = nodes[addr] ?: continue
                             if (node.status != BleConnectionStatus.CONNECTED) continue
-                            if (sentFootwellCount > 0) delay(22L)
+                            if (sentFootwellCount > 0) delay(48L)
                             writeBytesSerialized(node, pkts[1])
                             sentFootwellCount++
                         }
                     }
 
                     // Settle cooldown before next animation frame
-                    delay(95L)
+                    delay(140L)
                     continue
                 }
 
-                delay(12L)
+                delay(15L)
             }
         }
     }

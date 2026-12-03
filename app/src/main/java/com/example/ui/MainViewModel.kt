@@ -72,6 +72,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setStripBalancePercent(percent: Int) = engine.setStripBalancePercent(percent)
     fun setAutoConnectBle(enabled: Boolean) = engine.setAutoConnectBle(enabled)
     fun setAutoOpenOnCarStart(enabled: Boolean) = engine.setAutoOpenOnCarStart(enabled)
+    fun setAutoMinimizeAfterCarConnect(enabled: Boolean) = engine.setAutoMinimizeAfterCarConnect(enabled)
     fun setAutoEnableBluetooth(enabled: Boolean) = engine.setAutoEnableBluetooth(enabled)
     fun tryAutoEnableBluetooth(): Boolean = engine.bleManager.tryAutoEnableBluetooth()
 

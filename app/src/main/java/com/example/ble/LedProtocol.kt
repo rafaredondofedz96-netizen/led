@@ -202,7 +202,7 @@ object LedProtocol {
         val isSpiStrip = p == ProtocolProfile.LEDCAR_01 ||
             p == ProtocolProfile.LEDCAR_01_ONLY_7B ||
             p == ProtocolProfile.LEDCAR_01_ALT
-        val (c1, c2, c3) = mapRgbForStrip(
+        val (raw1, raw2, raw3) = mapRgbForStrip(
             argb = argb,
             brightnessPercent = brightnessPercent,
             colorOrder = colorOrder,
@@ -210,6 +210,11 @@ object LedProtocol {
             isAddressableStrip = isSpiStrip,
             stripBalancePercent = stripBalancePercent,
         )
+
+        val isFramingProtocol = isSpiStrip || p == ProtocolProfile.ELK_LED_LAMP
+        val c1 = if (isFramingProtocol) sanitizeFramePayloadByte(raw1) else raw1
+        val c2 = if (isFramingProtocol) sanitizeFramePayloadByte(raw2) else raw2
+        val c3 = if (isFramingProtocol) sanitizeFramePayloadByte(raw3) else raw3
 
         return when (p) {
             ProtocolProfile.LEDCAR_01, ProtocolProfile.LEDCAR_01_ONLY_7B, ProtocolProfile.AUTO -> byteArrayOf(
@@ -269,6 +274,18 @@ object LedProtocol {
                 c3.toByte(),
                 0x1E,
             )
+        }
+    }
+
+    /**
+     * Prevents RGB channel payloads from matching 0x7B/0xBF/0x7E/0xEF start/end markers used by
+     * LEDCAR-01 / ELK serial-over-BLE / RF sub-controller bridges (1-step delta is invisible).
+     */
+    private fun sanitizeFramePayloadByte(value: Int): Int {
+        val clamped = value.coerceIn(0, 255)
+        return when (clamped) {
+            0x7B, 0x7E, 0xBF, 0xEF -> clamped - 1
+            else -> clamped
         }
     }
 

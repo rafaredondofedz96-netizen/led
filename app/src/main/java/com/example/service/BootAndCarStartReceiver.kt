@@ -7,9 +7,9 @@ import android.content.Intent
 import com.example.SymphonyApp
 
 /**
- * Handles TS10 car head-unit cold boots, quickboot wakes, ACC-ON signals,
- * power connected, screen unlock, and Bluetooth adapter power-on so SymphonySync
- * opens, activates Bluetooth, reconnects LED controllers, and restores state.
+ * Handles TS10 car head-unit cold boots, quickboot wakes, ACC-ON / ACC-OFF signals,
+ * sleep wakes, and Bluetooth adapter power-on so SymphonySync wakes reliably on car start
+ * without ever interrupting other foreground apps during a drive.
  */
 class BootAndCarStartReceiver : BroadcastReceiver() {
 
@@ -23,15 +23,35 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
             Intent.ACTION_LOCKED_BOOT_COMPLETED,
             "android.intent.action.QUICKBOOT_POWERON",
             "com.htc.intent.action.QUICKBOOT_POWERON",
+            "autochips.intent.action.QB_POWERON",
             Intent.ACTION_MY_PACKAGE_REPLACED,
-            Intent.ACTION_POWER_CONNECTED,
             "com.ts.main.action.ACC_ON",
             "android.intent.action.ACC_ON",
             "com.fyt.boot.ACCON",
-            "com.qf.action.ACC_ON" -> {
+            "com.qf.action.ACC_ON",
+            "com.syu.ms.ACC_ON",
+            "com.xyauto.broadcast.ACC_ON",
+            "com.tw.acc.on" -> {
                 val pending = goAsync()
                 engine.onCarStartedEvent(
                     triggerOpenUi = true,
+                    reason = action,
+                    onComplete = { pending.finish() },
+                )
+            }
+
+            "com.ts.main.action.ACC_OFF",
+            "android.intent.action.ACC_OFF",
+            "com.fyt.boot.ACCOFF",
+            "com.qf.action.ACC_OFF",
+            "com.syu.ms.ACC_OFF" -> {
+                engine.onCarAccOff()
+            }
+
+            Intent.ACTION_POWER_CONNECTED -> {
+                val pending = goAsync()
+                engine.onCarStartedEvent(
+                    triggerOpenUi = false,
                     reason = action,
                     onComplete = { pending.finish() },
                 )
@@ -42,11 +62,9 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
                 engine.onBluetoothAdapterStateChanged(btState)
             }
 
-            Intent.ACTION_USER_PRESENT,
             Intent.ACTION_SCREEN_ON -> {
                 val pending = goAsync()
                 engine.onScreenOrUserWake(
-                    isUserPresent = action == Intent.ACTION_USER_PRESENT,
                     onComplete = { pending.finish() },
                 )
             }

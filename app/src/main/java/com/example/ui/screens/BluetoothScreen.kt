@@ -69,6 +69,7 @@ fun BluetoothScreen(
     onStripBalanceChange: (Int) -> Unit,
     onToggleAutoConnect: (Boolean) -> Unit,
     onToggleAutoOpenOnCarStart: (Boolean) -> Unit,
+    onToggleAutoMinimizeAfterConnect: (Boolean) -> Unit,
     onToggleAutoEnableBluetooth: (Boolean) -> Unit,
     onEnableBluetoothNow: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
@@ -99,6 +100,7 @@ fun BluetoothScreen(
                     onSelectDeviceColorOrder = onSelectDeviceColorOrder,
                     onToggleAutoConnect = onToggleAutoConnect,
                     onToggleAutoOpenOnCarStart = onToggleAutoOpenOnCarStart,
+                    onToggleAutoMinimizeAfterConnect = onToggleAutoMinimizeAfterConnect,
                     onToggleAutoEnableBluetooth = onToggleAutoEnableBluetooth,
                     onEnableBluetoothNow = onEnableBluetoothNow,
                 )
@@ -152,6 +154,7 @@ fun BluetoothScreen(
                 onSelectDeviceColorOrder = onSelectDeviceColorOrder,
                 onToggleAutoConnect = onToggleAutoConnect,
                 onToggleAutoOpenOnCarStart = onToggleAutoOpenOnCarStart,
+                onToggleAutoMinimizeAfterConnect = onToggleAutoMinimizeAfterConnect,
                 onToggleAutoEnableBluetooth = onToggleAutoEnableBluetooth,
                 onEnableBluetoothNow = onEnableBluetoothNow,
             )
@@ -198,6 +201,7 @@ private fun ConnectionStatusCard(
     onSelectDeviceColorOrder: (String, ColorOrder?) -> Unit,
     onToggleAutoConnect: (Boolean) -> Unit,
     onToggleAutoOpenOnCarStart: (Boolean) -> Unit,
+    onToggleAutoMinimizeAfterConnect: (Boolean) -> Unit,
     onToggleAutoEnableBluetooth: (Boolean) -> Unit,
     onEnableBluetoothNow: () -> Unit,
 ) {
@@ -412,6 +416,29 @@ private fun ConnectionStatusCard(
                     checked = state.prefs.autoOpenOnCarStart,
                     onCheckedChange = onToggleAutoOpenOnCarStart,
                     modifier = Modifier.testTag("ble_autoopen_switch"),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Volver al fondo tras conectar",
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                    Text(
+                        text = "Al abrirse sola con el coche, se minimiza al conectar los LED y sigue en segundo plano",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                    )
+                }
+                Switch(
+                    checked = state.prefs.autoMinimizeAfterCarConnect,
+                    onCheckedChange = onToggleAutoMinimizeAfterConnect,
+                    modifier = Modifier.testTag("ble_autominimize_switch"),
                 )
             }
 

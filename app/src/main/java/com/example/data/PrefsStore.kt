@@ -106,6 +106,7 @@ data class SavedAppPrefs(
     val pollIntervalMs: Long = 1200L,
     val autoConnectBle: Boolean = true,
     val autoOpenOnCarStart: Boolean = true,
+    val autoMinimizeAfterCarConnect: Boolean = true,
     val autoEnableBluetooth: Boolean = true,
     val githubRepo: String = "",
 ) {
@@ -150,6 +151,7 @@ class PrefsStore(context: Context) {
         val POLL_INTERVAL = longPreferencesKey("poll_interval_ms")
         val AUTO_CONNECT_BLE = booleanPreferencesKey("auto_connect_ble")
         val AUTO_OPEN_ON_CAR_START = booleanPreferencesKey("auto_open_on_car_start")
+        val AUTO_MINIMIZE_AFTER_CONNECT = booleanPreferencesKey("auto_minimize_after_connect")
         val AUTO_ENABLE_BLUETOOTH = booleanPreferencesKey("auto_enable_bluetooth")
         val GITHUB_REPO = stringPreferencesKey("github_repo")
     }
@@ -215,6 +217,7 @@ class PrefsStore(context: Context) {
             pollIntervalMs = (p[Keys.POLL_INTERVAL] ?: 1200L).coerceIn(800L, 5000L),
             autoConnectBle = p[Keys.AUTO_CONNECT_BLE] ?: true,
             autoOpenOnCarStart = p[Keys.AUTO_OPEN_ON_CAR_START] ?: true,
+            autoMinimizeAfterCarConnect = p[Keys.AUTO_MINIMIZE_AFTER_CONNECT] ?: true,
             autoEnableBluetooth = p[Keys.AUTO_ENABLE_BLUETOOTH] ?: true,
             githubRepo = p[Keys.GITHUB_REPO] ?: "",
         )
@@ -388,6 +391,10 @@ class PrefsStore(context: Context) {
 
     suspend fun setAutoOpenOnCarStart(enabled: Boolean) {
         dataStore.edit { it[Keys.AUTO_OPEN_ON_CAR_START] = enabled }
+    }
+
+    suspend fun setAutoMinimizeAfterCarConnect(enabled: Boolean) {
+        dataStore.edit { it[Keys.AUTO_MINIMIZE_AFTER_CONNECT] = enabled }
     }
 
     suspend fun setAutoEnableBluetooth(enabled: Boolean) {
