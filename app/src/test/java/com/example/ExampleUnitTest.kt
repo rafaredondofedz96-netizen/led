@@ -165,8 +165,55 @@ class ExampleUnitTest {
         assertTrue(defaults.autoEnableBluetooth)
         assertFalse(defaults.manualEffectActive)
         assertEquals(65, defaults.stripBalancePercent)
-        assertEquals(CoverSyncStyle.PRIMARY_BREATHING, defaults.coverSyncStyle)
-        assertTrue(CoverSyncStyle.entries.size >= 9)
+        assertEquals(12, defaults.pulseMinBrightness)
+        assertEquals(CoverSyncStyle.LATIDO, defaults.coverSyncStyle)
+        assertEquals(3, CoverSyncStyle.entries.size)
+        assertEquals(CoverSyncStyle.LATIDO, CoverSyncStyle.fromId("primary_pulse"))
+        assertEquals(CoverSyncStyle.FLUJO_SUAVE, CoverSyncStyle.fromId("tri_flow"))
+        assertEquals(CoverSyncStyle.FIJO, CoverSyncStyle.fromId("solid"))
+    }
+
+    @Test
+    fun `track color slot encode decode preserves per-song selection`() {
+        val encoded = com.example.data.PrefsStore.encodeTrackColorSlots(
+            mapOf("track_abc" to 2, "track_xyz" to 1)
+        )
+        val decoded = com.example.data.PrefsStore.decodeTrackColorSlots(encoded)
+        assertEquals(2, decoded["track_abc"])
+        assertEquals(1, decoded["track_xyz"])
+    }
+
+    @Test
+    fun `lerpHsvSmooth transitions red to orange smoothly at high saturation without dark dips`() {
+        val neonRed = 0xFFFF000C.toInt()
+        val neonOrange = 0xFFFF4400.toInt()
+        val mid = AlbumPaletteExtractor.lerpHsvSmooth(neonRed, neonOrange, 0.5f)
+        val midR = (mid shr 16) and 0xFF
+        val midG = (mid shr 8) and 0xFF
+        val midB = mid and 0xFF
+        assertEquals(255, midR)
+        assertTrue("Midpoint green ($midG) should glide cleanly between 0 and 68", midG in 20..50)
+        assertTrue("Midpoint blue ($midB) should remain near zero for vivid neon", midB <= 8)
+    }
+
+    @Test
+    fun `diagnostic logger captures events and renders report`() {
+        com.example.core.DiagnosticLogger.clear()
+        com.example.core.DiagnosticLogger.log("BOOT", "Test boot")
+        com.example.core.DiagnosticLogger.logTx(
+            deviceName = "LEDCAR-01",
+            address = "0BE6",
+            charShortUuid = "FFE1",
+            writeTypeLabel = "NR",
+            hex = "7B FF 07 00 00 FF 00 FF BF",
+            latencyMs = 5L,
+            statusOk = true,
+            note = "LIVE-P1",
+        )
+        val report = com.example.core.DiagnosticLogger.buildFullReport(listOf("Header: OK"))
+        assertTrue(report.contains("SYMPHONYSYNC REPORTE DIAGNOSTICO"))
+        assertTrue(report.contains("7B FF 07 00 00 FF 00 FF BF"))
+        assertTrue(report.contains("TX=1"))
     }
 
     @Test
@@ -191,7 +238,7 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `album palette extractor keeps dominant cover tones and ignores tiny accent stickers`() {
+    fun `album palette extractor produces vivid neon colors with zero pastel bleed`() {
         val w = 40
         val h = 40
         val pixels = IntArray(w * h)
@@ -209,6 +256,16 @@ class ExampleUnitTest {
         val pB = neutralCover.primaryArgb and 0xFF
         assertTrue("Neutral cover should not jump to saturated red ($pR,$pG,$pB)", pB > 170 && pG > 170)
 
+        // Pastel pale green & pastel pink cover -> snapped into vivid Neon colors (zero pastel white wash)
+        for (i in pixels.indices) {
+            pixels[i] = if (i < (pixels.size * 0.65f).toInt()) 0xFF9AF0AE.toInt() else 0xFFFFA8CC.toInt()
+        }
+        val pastelToNeon = AlbumPaletteExtractor.extractFromPixels(pixels, w, h)
+        val gPriR = (pastelToNeon.primaryArgb shr 16) and 0xFF
+        val gPriG = (pastelToNeon.primaryArgb shr 8) and 0xFF
+        val gPriB = pastelToNeon.primaryArgb and 0xFF
+        assertTrue("Pastel green should become saturated Neon green ($gPriR,$gPriG,$gPriB)", gPriG == 255 && gPriR == 0)
+
         // 70% royal blue + 30% warm coral-orange
         for (i in pixels.indices) {
             pixels[i] = if (i < (pixels.size * 0.70f).toInt()) 0xFF1A4FD6.toInt() else 0xFFFF7A33.toInt()
@@ -224,7 +281,6 @@ class ExampleUnitTest {
 
     @Test
     fun `strip diode balance preserves identical white and green between 7B and 7E while trimming crimson blue bleed`() {
-        // Warm white / cream must match identically on 7B strips and 7E footwells (never turn yellow/orange)
         val warmWhitePackets = LedProtocol.buildColorPackets(
             profile = ProtocolProfile.LEDCAR_01,
             stripArgb = 0xFFDCD2B4.toInt(),
@@ -238,7 +294,6 @@ class ExampleUnitTest {
         assertEquals(warmWhitePackets[0][4], warmWhitePackets[1][5])
         assertEquals(warmWhitePackets[0][5], warmWhitePackets[1][6])
 
-        // Greenish tones must also match identically on 7B strips and 7E footwells
         val greenPackets = LedProtocol.buildColorPackets(
             profile = ProtocolProfile.LEDCAR_01,
             stripArgb = 0xFF40D050.toInt(),
@@ -252,7 +307,6 @@ class ExampleUnitTest {
         assertEquals(greenPackets[0][4], greenPackets[1][5])
         assertEquals(greenPackets[0][5], greenPackets[1][6])
 
-        // Warm crimson/coral-red that tends to look pink on 0x7B SPI strips
         val crimsonPackets = LedProtocol.buildColorPackets(
             profile = ProtocolProfile.LEDCAR_01,
             stripArgb = 0xFFE62855.toInt(),
@@ -267,7 +321,6 @@ class ExampleUnitTest {
         val footwellBlue7E = crimsonPackets[1][6].toInt() and 0xFF
         assertTrue("7B strip blue ($stripBlue7B) should be lower than 7E ($footwellBlue7E)", stripBlue7B < footwellBlue7E)
 
-        // Pure blue must stay full 255 on 7B strips
         val bluePackets = LedProtocol.buildColorPackets(
             profile = ProtocolProfile.LEDCAR_01,
             stripArgb = 0xFF0000FF.toInt(),
@@ -288,8 +341,8 @@ class ExampleUnitTest {
             "rafa/SymphonySync",
             GitHubUpdateChecker.normalizeRepoInput("https://github.com/rafa/SymphonySync.git"),
         )
-        assertTrue(GitHubUpdateChecker.isNewerVersion("1.9.0", "1.8.0"))
-        assertFalse(GitHubUpdateChecker.isNewerVersion("1.9.0", "1.9.0"))
-        assertFalse(GitHubUpdateChecker.isNewerVersion("1.7.0", "1.8.0"))
+        assertTrue(GitHubUpdateChecker.isNewerVersion("2.0.0", "1.9.0"))
+        assertFalse(GitHubUpdateChecker.isNewerVersion("2.0.0", "2.0.0"))
+        assertFalse(GitHubUpdateChecker.isNewerVersion("1.9.0", "2.0.0"))
     }
 }

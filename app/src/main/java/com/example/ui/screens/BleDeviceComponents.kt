@@ -241,6 +241,7 @@ internal fun Ts10AutoStartPermissionsCard(
     isIgnoringBatteryOpt: Boolean,
     onRequestOverlayPermission: () -> Unit,
     onRequestBatteryExemption: () -> Unit,
+    onTestCarAutoStart: () -> Unit,
 ) {
     Surface(
         shape = MaterialTheme.shapes.large,
@@ -257,7 +258,7 @@ internal fun Ts10AutoStartPermissionsCard(
         ) {
             Text("Permisos Radio TS10 (Auto-Inicio)", style = MaterialTheme.typography.titleLarge)
             Text(
-                text = "En Android de coche, estos 2 permisos permiten abrir la app al dar contacto y evitar que el sistema desconecte el Bluetooth en reposo.",
+                text = "En radios TS10, además de estos 2 permisos de Android, añade SymphonySync a la \"Lista Blanca / App de inicio\" en Ajustes del Coche para que no la cierre al dormir.",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary,
             )
@@ -314,6 +315,17 @@ internal fun Ts10AutoStartPermissionsCard(
                         Text("Permitir", color = AmberWarn)
                     }
                 }
+            }
+
+            OutlinedButton(
+                onClick = onTestCarAutoStart,
+                border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.7f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("test_ts10_autostart_btn"),
+            ) {
+                Text("Probar Auto-Inicio TS10 ahora", color = NeonCyan)
             }
         }
     }

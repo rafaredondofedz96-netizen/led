@@ -17,6 +17,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import com.example.core.DiagnosticLogger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -133,7 +134,7 @@ class SymphonyBleManager(private val context: Context) {
 
     private val gattWriteMutex = Mutex()
     private val controlChannel = Channel<Pair<String, ByteArray>>(capacity = 64)
-    private val liveBatchChannel = Channel<List<Pair<String, List<ByteArray>>>>(capacity = Channel.CONFLATED)
+    private val liveBatchChannel = Channel<List<Pair<String, List<ByteArray?>>>>(capacity = Channel.CONFLATED)
     private var dispatchJob: Job? = null
     private var scanJob: Job? = null
 
@@ -196,6 +197,7 @@ class SymphonyBleManager(private val context: Context) {
     }
 
     fun handleBluetoothAdapterStateChanged(isEnabled: Boolean) {
+        DiagnosticLogger.log("BLE", "Adaptador BT -> isEnabled=$isEnabled")
         if (!isEnabled) {
             // Clear stale GATT nodes without marking manually disconnected so ACC-ON reconnects cleanly
             nodes.keys.toList().forEach { closeNodeInternal(it) }
@@ -407,6 +409,7 @@ class SymphonyBleManager(private val context: Context) {
             detectedProfile = LedProtocol.detectProfile(name, null),
         )
         nodes[address] = node
+        DiagnosticLogger.log("BLE", "Conectando GATT a $name($address)…")
         publishNodesState()
 
         val callback = createGattCallback(address)
@@ -419,6 +422,7 @@ class SymphonyBleManager(private val context: Context) {
             delay(10_000L)
             val current = nodes[address]
             if (current === node && current.status != BleConnectionStatus.CONNECTED) {
+                DiagnosticLogger.log("BLE", "Timeout conexión $name($address) 10s", isError = true)
                 closeNodeInternal(address)
                 publishNodesState()
             }
@@ -520,6 +524,7 @@ class SymphonyBleManager(private val context: Context) {
             if (node.gatt !== g) return
 
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                DiagnosticLogger.log("GATT", "${node.name}($address) CONNECTED -> descubriendo servicios")
                 node.status = BleConnectionStatus.DISCOVERING
                 publishNodesState()
                 runCatching {
@@ -528,9 +533,15 @@ class SymphonyBleManager(private val context: Context) {
                     g.discoverServices()
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                val isErr = status != BluetoothGatt.GATT_SUCCESS && status != 0
+                DiagnosticLogger.log(
+                    "GATT",
+                    "${node.name}($address) DISCONNECTED status=$status",
+                    isError = isErr,
+                )
                 closeNodeInternal(address)
                 publishNodesState(
-                    if (status != BluetoothGatt.GATT_SUCCESS && status != 0) {
+                    if (isErr) {
                         "${node.name} desconectado (código $status)"
                     } else null
                 )
@@ -542,6 +553,7 @@ class SymphonyBleManager(private val context: Context) {
             if (node.gatt !== g) return
 
             if (status != BluetoothGatt.GATT_SUCCESS) {
+                DiagnosticLogger.log("GATT", "${node.name}($address) onServicesDiscovered ERR status=$status", isError = true)
                 closeNodeInternal(address)
                 publishNodesState("Error GATT en ${node.name} ($status)")
                 return
@@ -558,18 +570,25 @@ class SymphonyBleManager(private val context: Context) {
             } ?: writable.firstOrNull()
 
             if (chosen == null) {
+                DiagnosticLogger.log("GATT", "${node.name}($address) sin característica escribible", isError = true)
                 closeNodeInternal(address)
                 publishNodesState("${node.name} no tiene característica LED escribible")
                 return
             }
 
             val uuidStr = chosen.uuid.toString()
+            val props = chosen.properties
+            val writeMode = if ((props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) "NO_RSP" else "DEFAULT"
             node.connectTimeoutJob?.cancel()
             node.connectTimeoutJob = null
             node.writeChar = chosen
             node.activeCharUuid = uuidStr
             node.detectedProfile = LedProtocol.detectProfile(node.name, uuidStr)
             node.status = BleConnectionStatus.CONNECTED
+            DiagnosticLogger.log(
+                "GATT",
+                "${node.name}($address) LISTO uuid=${uuidStr.take(8)} mode=$writeMode profile=${node.detectedProfile.id}",
+            )
             _state.update { it.copy(statusMessage = null) }
             publishNodesState()
         }
@@ -581,15 +600,18 @@ class SymphonyBleManager(private val context: Context) {
         ) {
             val node = nodes[address] ?: return
             if (node.gatt !== g) return
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                DiagnosticLogger.log("GATT", "${node.name}($address) write cb FAIL status=$status", isError = true)
+            }
             node.pendingWrite?.complete(status == BluetoothGatt.GATT_SUCCESS)
         }
     }
 
     /**
      * Global serialized lockstep BLE dispatcher:
-     * 1) Never fires concurrent GATT writes across controllers (48ms gap matches BALANCED BLE interval).
-     * 2) Sends 0x7B strips to all controllers first, waits 95ms for LEDCAR-01 SPI/RF door-bridge
-     *    settle (eliminates half-split strips & random flashes), then sends 0x7E footwells to all.
+     * 1) Sends only packets that actually changed per node (never floods unchanged 0x7E or 0x7B).
+     * 2) Sends 0x7B strips to all controllers first, waits 75ms for LEDCAR-01 SPI/RF door-bridge
+     *    settle, then sends 0x7E footwells to all.
      * 3) Drains stale live frames whenever a power/brightness control command is queued.
      */
     private fun startDispatchLoop() {
@@ -602,51 +624,51 @@ class SymphonyBleManager(private val context: Context) {
                     val (addr, bytes) = ctrl
                     val node = nodes[addr]
                     if (node != null && node.status == BleConnectionStatus.CONNECTED) {
-                        writeBytesSerialized(node, bytes)
-                        delay(110L)
+                        writeBytesSerialized(node, bytes, note = "CTRL")
+                        delay(90L)
                     }
                     continue
                 }
 
                 val batch = liveBatchChannel.tryReceive().getOrNull()
                 if (batch != null && batch.isNotEmpty()) {
-                    // Phase 1: Primary frame (0x7B strips / single-frame devices) across all controllers
                     var sentPrimaryCount = 0
                     for ((addr, pkts) in batch) {
                         if (!isActive || pkts.isEmpty()) continue
+                        val pkt0 = pkts[0] ?: continue
                         val node = nodes[addr] ?: continue
                         if (node.status != BleConnectionStatus.CONNECTED) continue
-                        if (sentPrimaryCount > 0) delay(48L)
-                        writeBytesSerialized(node, pkts[0])
+                        if (sentPrimaryCount > 0) delay(42L)
+                        writeBytesSerialized(node, pkt0, note = "LIVE-P1")
                         sentPrimaryCount++
                     }
 
-                    // Phase 2: Footwell frame (0x7E) after full SPI bit-bang & RF relay settle
-                    val hasFootwellFrames = batch.any { it.second.size > 1 }
+                    val hasFootwellFrames = batch.any { it.second.size > 1 && it.second[1] != null }
                     if (hasFootwellFrames) {
-                        delay(95L)
+                        if (sentPrimaryCount > 0) delay(75L)
                         var sentFootwellCount = 0
                         for ((addr, pkts) in batch) {
                             if (!isActive || pkts.size <= 1) continue
+                            val pkt1 = pkts[1] ?: continue
                             val node = nodes[addr] ?: continue
                             if (node.status != BleConnectionStatus.CONNECTED) continue
-                            if (sentFootwellCount > 0) delay(48L)
-                            writeBytesSerialized(node, pkts[1])
+                            if (sentFootwellCount > 0) delay(42L)
+                            writeBytesSerialized(node, pkt1, note = "LIVE-P2")
                             sentFootwellCount++
                         }
                     }
 
-                    // Settle cooldown before next animation frame
-                    delay(140L)
+                    delay(45L)
                     continue
                 }
 
-                delay(15L)
+                delay(12L)
             }
         }
     }
 
     fun sendPowerAll(on: Boolean) {
+        DiagnosticLogger.log("BLE", "sendPowerAll(on=$on)")
         nodes.values
             .filter { it.status == BleConnectionStatus.CONNECTED }
             .sortedBy { it.address }
@@ -702,7 +724,7 @@ class SymphonyBleManager(private val context: Context) {
             .sortedBy { it.address }
         if (connectedNodes.isEmpty()) return
 
-        val batch = mutableListOf<Pair<String, List<ByteArray>>>()
+        val filteredBatch = mutableListOf<Pair<String, List<ByteArray?>>>()
         var anyChanged = false
 
         connectedNodes.forEachIndexed { idx, node ->
@@ -726,23 +748,19 @@ class SymphonyBleManager(private val context: Context) {
                 stripBalancePercent = stripBalancePercent,
             )
             val prev = node.lastColorPackets
-            if (prev == null || !packetListsEqual(prev, packets)) {
-                anyChanged = true
+            val toSendForNode = packets.mapIndexed { i, pkt ->
+                val prevPkt = prev?.getOrNull(i)
+                if (prevPkt != null && prevPkt.contentEquals(pkt)) null else pkt
             }
-            batch.add(node.address to packets)
+            if (toSendForNode.any { it != null }) {
+                anyChanged = true
+                node.lastColorPackets = packets
+                filteredBatch.add(node.address to toSendForNode)
+            }
         }
 
         if (!anyChanged) return
-        batch.forEach { (addr, pkts) -> nodes[addr]?.lastColorPackets = pkts }
-        liveBatchChannel.trySend(batch)
-    }
-
-    private fun packetListsEqual(a: List<ByteArray>, b: List<ByteArray>): Boolean {
-        if (a.size != b.size) return false
-        for (i in a.indices) {
-            if (!a[i].contentEquals(b[i])) return false
-        }
-        return true
+        liveBatchChannel.trySend(filteredBatch)
     }
 
     fun sendTestFlashToDevice(
@@ -756,12 +774,13 @@ class SymphonyBleManager(private val context: Context) {
         val profile = effectiveProfileFor(node)
         val order = effectiveColorOrderFor(node, defaultColorOrder)
         node.lastColorPackets = null
+        DiagnosticLogger.log("BLE", "Test flash en ${node.name}($address)")
         LedProtocol.buildPowerPackets(profile, true).forEach { controlChannel.trySend(address to it) }
         LedProtocol.buildBrightnessPackets(profile, 100).forEach { controlChannel.trySend(address to it) }
         LedProtocol.buildColorPackets(
             profile = profile,
-            stripArgb = 0xFF00E5FF.toInt(),
-            footwellArgb = 0xFF00E5FF.toInt(),
+            stripArgb = 0xFF00E1FF.toInt(),
+            footwellArgb = 0xFF00E1FF.toInt(),
             brightnessPercent = 100,
             colorOrder = order,
             pureLedCalibration = pureLedCalibration,
@@ -770,7 +789,7 @@ class SymphonyBleManager(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun writeBytesSerialized(node: BleNode, bytes: ByteArray) {
+    private suspend fun writeBytesSerialized(node: BleNode, bytes: ByteArray, note: String = "") {
         gattWriteMutex.withLock {
             val currentGatt = node.gatt ?: return
             val char = node.writeChar ?: return
@@ -782,6 +801,9 @@ class SymphonyBleManager(private val context: Context) {
                 } else {
                     BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                 }
+            val writeTypeLabel =
+                if (writeType == BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) "NR" else "WR"
+            val shortUuid = node.activeCharUuid?.takeIf { it.length >= 8 }?.substring(4, 8)?.uppercase() ?: "----"
 
             val deferred = CompletableDeferred<Boolean>()
             node.pendingWrite = deferred
@@ -801,14 +823,25 @@ class SymphonyBleManager(private val context: Context) {
                 }
             }.getOrDefault(false)
 
+            val hex = LedProtocol.toHexString(bytes)
             if (queued) {
                 val timeoutMs = if (writeType == BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) 140L else 55L
-                withTimeoutOrNull(timeoutMs) { deferred.await() }
+                val cbResult = withTimeoutOrNull(timeoutMs) { deferred.await() }
                 node.pendingWrite = null
 
-                val hex = LedProtocol.toHexString(bytes)
                 node.lastTxHex = hex
                 val elapsed = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
+                val ok = cbResult != false
+                DiagnosticLogger.logTx(
+                    deviceName = node.name,
+                    address = node.address.takeLast(5),
+                    charShortUuid = shortUuid,
+                    writeTypeLabel = writeTypeLabel,
+                    hex = hex,
+                    latencyMs = elapsed,
+                    statusOk = ok,
+                    note = if (cbResult == null) "$note(NO_CB)" else note,
+                )
                 _state.update { state ->
                     val updatedMap = state.devicesByAddress[node.address]?.let { existing ->
                         state.devicesByAddress + (node.address to existing.copy(lastTxHex = hex))
@@ -821,6 +854,17 @@ class SymphonyBleManager(private val context: Context) {
                 }
             } else {
                 node.pendingWrite = null
+                val elapsed = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
+                DiagnosticLogger.logTx(
+                    deviceName = node.name,
+                    address = node.address.takeLast(5),
+                    charShortUuid = shortUuid,
+                    writeTypeLabel = writeTypeLabel,
+                    hex = hex,
+                    latencyMs = elapsed,
+                    statusOk = false,
+                    note = "$note(QUEUE_FAIL)",
+                )
             }
         }
     }

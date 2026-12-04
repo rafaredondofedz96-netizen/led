@@ -4,12 +4,14 @@ import android.bluetooth.BluetoothAdapter
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import com.example.SymphonyApp
+import com.example.core.DiagnosticLogger
 
 /**
  * Handles TS10 car head-unit cold boots, quickboot wakes, ACC-ON / ACC-OFF signals,
- * sleep wakes, and Bluetooth adapter power-on so SymphonySync wakes reliably on car start
- * without ever interrupting other foreground apps during a drive.
+ * sleep wakes, user unlock, and Bluetooth adapter power-on. Starts SymphonySyncService
+ * synchronously inside onReceive so TS10 grants immediate foreground priority.
  */
 class BootAndCarStartReceiver : BroadcastReceiver() {
 
@@ -17,6 +19,8 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
         val action = intent?.action ?: return
         val app = context.applicationContext as? SymphonyApp ?: return
         val engine = app.syncEngine
+
+        DiagnosticLogger.log("BOOT", "Broadcast recibido: $action")
 
         when (action) {
             Intent.ACTION_BOOT_COMPLETED,
@@ -32,6 +36,7 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
             "com.syu.ms.ACC_ON",
             "com.xyauto.broadcast.ACC_ON",
             "com.tw.acc.on" -> {
+                startSyncServiceSynchronously(context)
                 val pending = goAsync()
                 engine.onCarStartedEvent(
                     triggerOpenUi = true,
@@ -49,6 +54,7 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
             }
 
             Intent.ACTION_POWER_CONNECTED -> {
+                startSyncServiceSynchronously(context)
                 val pending = goAsync()
                 engine.onCarStartedEvent(
                     triggerOpenUi = false,
@@ -59,12 +65,18 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
 
             BluetoothAdapter.ACTION_STATE_CHANGED -> {
                 val btState = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                if (btState == BluetoothAdapter.STATE_ON) {
+                    startSyncServiceSynchronously(context)
+                }
                 engine.onBluetoothAdapterStateChanged(btState)
             }
 
-            Intent.ACTION_SCREEN_ON -> {
+            Intent.ACTION_SCREEN_ON,
+            Intent.ACTION_USER_PRESENT -> {
+                startSyncServiceSynchronously(context)
                 val pending = goAsync()
                 engine.onScreenOrUserWake(
+                    reason = action,
                     onComplete = { pending.finish() },
                 )
             }
@@ -72,6 +84,19 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
             Intent.ACTION_SCREEN_OFF -> {
                 engine.onScreenOff()
             }
+        }
+    }
+
+    private fun startSyncServiceSynchronously(context: Context) {
+        val serviceIntent = Intent(context.applicationContext, SymphonySyncService::class.java)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.applicationContext.startForegroundService(serviceIntent)
+            } else {
+                context.applicationContext.startService(serviceIntent)
+            }
+        }.onFailure { err ->
+            DiagnosticLogger.log("BOOT", "Error iniciando servicio foreground: ${err.message}", isError = true)
         }
     }
 }

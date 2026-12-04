@@ -263,15 +263,14 @@ fun QuickColorSwatches(
     modifier: Modifier = Modifier,
 ) {
     val presets = listOf(
-        0xFFFF1744.toInt(),
-        0xFFFF6D00.toInt(),
-        0xFFFFEA00.toInt(),
-        0xFF00E676.toInt(),
-        0xFF00E5FF.toInt(),
-        0xFF2979FF.toInt(),
-        0xFF8C52FF.toInt(),
-        0xFFFF3D8B.toInt(),
-        0xFFFFFFFF.toInt(),
+        0xFFFF000C.toInt(), // Rojo Neón
+        0xFFFF4400.toInt(), // Naranja Neón
+        0xFFFFE100.toInt(), // Amarillo Neón
+        0xFF00FF1C.toInt(), // Verde Neón
+        0xFF00E1FF.toInt(), // Cian Neón
+        0xFF0030FF.toInt(), // Azul Eléctrico
+        0xFF8C00FF.toInt(), // Violeta Neón
+        0xFFFF006E.toInt(), // Magenta Neón
     )
 
     Row(

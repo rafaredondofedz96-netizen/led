@@ -8,8 +8,11 @@ import com.example.SymphonyApp
 import com.example.ble.BleUiState
 import com.example.ble.ColorOrder
 import com.example.ble.ProtocolProfile
+import com.example.core.DiagnosticLogger
+import com.example.core.DiagnosticStats
 import com.example.core.LivePlaybackState
 import com.example.data.CoverSyncStyle
+import com.example.data.PulseWaveform
 import com.example.data.SavedAppPrefs
 import com.example.update.UpdateCheckState
 import kotlinx.coroutines.flow.SharingStarted
@@ -28,6 +31,7 @@ data class MainUiState(
     val ble: BleUiState = BleUiState(),
     val playback: LivePlaybackState = LivePlaybackState(),
     val updateState: UpdateCheckState = UpdateCheckState.Idle,
+    val diagnosticStats: DiagnosticStats = DiagnosticStats(),
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -39,12 +43,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         engine.bleState,
         engine.playback,
         engine.updateState,
-    ) { prefs, ble, playback, updateState ->
+        DiagnosticLogger.stats,
+    ) { prefs, ble, playback, updateState, diagStats ->
         MainUiState(
             prefs = prefs,
             ble = ble,
             playback = playback,
             updateState = updateState,
+            diagnosticStats = diagStats,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -75,15 +81,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setAutoMinimizeAfterCarConnect(enabled: Boolean) = engine.setAutoMinimizeAfterCarConnect(enabled)
     fun setAutoEnableBluetooth(enabled: Boolean) = engine.setAutoEnableBluetooth(enabled)
     fun tryAutoEnableBluetooth(): Boolean = engine.bleManager.tryAutoEnableBluetooth()
+    fun simulateCarStartLaunchTest() = engine.simulateCarStartLaunchTest()
 
     fun togglePower(on: Boolean) = engine.togglePower(on)
     fun setBrightness(percent: Int) = engine.setBrightness(percent)
     fun setTransitionSpeed(speed: Int) = engine.setTransitionSpeed(speed)
+    fun setColorSmoothingSpeed(speed: Int) = engine.setColorSmoothingSpeed(speed)
     fun setPulseMinBrightness(minPercent: Int) = engine.setPulseMinBrightness(minPercent)
+    fun setPulseWaveform(waveform: PulseWaveform) = engine.setPulseWaveform(waveform)
+    fun setFlowThreeColors(threeColors: Boolean) = engine.setFlowThreeColors(threeColors)
+    fun setFlowPulseDepth(depthPercent: Int) = engine.setFlowPulseDepth(depthPercent)
+    fun selectTrackColorSlot(slot: Int) = engine.selectTrackColorSlot(slot)
     fun setSyncEnabled(enabled: Boolean) = engine.setSyncEnabled(enabled)
     fun setCoverSyncStyle(style: CoverSyncStyle) = engine.setCoverSyncStyle(style)
     fun setManualColor(argb: Int) = engine.setManualColor(argb)
     fun setPollIntervalMs(intervalMs: Long) = engine.setPollIntervalMs(intervalMs)
+
+    fun buildDiagnosticReport(): String = engine.buildDiagnosticReport()
+    fun clearDiagnosticLogs() = engine.clearDiagnosticLogs()
 
     fun buildSpotifyAuthUrl(clientId: String, clientSecret: String): String? =
         engine.saveCredentialsAndBuildAuthUrl(clientId, clientSecret)

@@ -40,6 +40,7 @@ import com.example.R
 import com.example.ble.ColorOrder
 import com.example.ble.ProtocolProfile
 import com.example.ui.MainUiState
+import com.example.ui.components.DiagnosticReporterCard
 import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.CockpitBorder
 import com.example.ui.theme.CockpitSurface
@@ -74,6 +75,9 @@ fun BluetoothScreen(
     onEnableBluetoothNow: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onRequestBatteryExemption: () -> Unit,
+    onTestCarAutoStart: () -> Unit,
+    onBuildDiagnosticReport: () -> String,
+    onClearDiagnosticLogs: () -> Unit,
 ) {
     val ble = state.ble
     if (isWidescreen) {
@@ -109,6 +113,7 @@ fun BluetoothScreen(
                     isIgnoringBatteryOpt = isIgnoringBatteryOpt,
                     onRequestOverlayPermission = onRequestOverlayPermission,
                     onRequestBatteryExemption = onRequestBatteryExemption,
+                    onTestCarAutoStart = onTestCarAutoStart,
                 )
                 ColorCalibrationCard(
                     colorOrder = state.prefs.colorOrder,
@@ -124,16 +129,25 @@ fun BluetoothScreen(
                     onSelect = onSelectProtocol,
                 )
             }
-            DiscoveredDevicesCard(
-                devices = ble.discoveredDevices,
-                isScanning = ble.isScanning,
-                devicesByAddress = ble.devicesByAddress.mapValues { it.value.status },
-                onConnect = onConnectDevice,
-                onDisconnectDevice = onDisconnectDevice,
+            Column(
                 modifier = Modifier
                     .weight(1f)
                     .verticalScroll(rememberScrollState()),
-            )
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                DiagnosticReporterCard(
+                    stats = state.diagnosticStats,
+                    onBuildReport = onBuildDiagnosticReport,
+                    onClearLogs = onClearDiagnosticLogs,
+                )
+                DiscoveredDevicesCard(
+                    devices = ble.discoveredDevices,
+                    isScanning = ble.isScanning,
+                    devicesByAddress = ble.devicesByAddress.mapValues { it.value.status },
+                    onConnect = onConnectDevice,
+                    onDisconnectDevice = onDisconnectDevice,
+                )
+            }
         }
     } else {
         Column(
@@ -158,11 +172,17 @@ fun BluetoothScreen(
                 onToggleAutoEnableBluetooth = onToggleAutoEnableBluetooth,
                 onEnableBluetoothNow = onEnableBluetoothNow,
             )
+            DiagnosticReporterCard(
+                stats = state.diagnosticStats,
+                onBuildReport = onBuildDiagnosticReport,
+                onClearLogs = onClearDiagnosticLogs,
+            )
             Ts10AutoStartPermissionsCard(
                 hasOverlayPermission = hasOverlayPermission,
                 isIgnoringBatteryOpt = isIgnoringBatteryOpt,
                 onRequestOverlayPermission = onRequestOverlayPermission,
                 onRequestBatteryExemption = onRequestBatteryExemption,
+                onTestCarAutoStart = onTestCarAutoStart,
             )
             DiscoveredDevicesCard(
                 devices = ble.discoveredDevices,

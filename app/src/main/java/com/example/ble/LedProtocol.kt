@@ -134,7 +134,7 @@ object LedProtocol {
             val minC = minOf(r, g, b)
             val isNeutralWhite = (maxC - minC) < 28 && maxC > 160
             if (!isNeutralWhite && maxC > 0) {
-                val gamma = 1.80
+                val gamma = 1.50
                 r = calibrateChannel(r, maxC, gamma)
                 g = calibrateChannel(g, maxC, gamma)
                 b = calibrateChannel(b, maxC, gamma)
@@ -178,12 +178,12 @@ object LedProtocol {
         }
     }
 
-    private fun calibrateChannel(channel: Int, maxChannel: Int, gamma: Double = 1.85): Int {
+    private fun calibrateChannel(channel: Int, maxChannel: Int, gamma: Double = 1.50): Int {
         if (channel == 0) return 0
         val ratio = channel.toFloat() / maxChannel.toFloat()
-        if (ratio < 0.11f) return 0
-        val kneeFactor = if (ratio < 0.28f) {
-            ((ratio - 0.11f) / 0.17f).coerceIn(0f, 1f)
+        if (ratio < 0.10f) return 0
+        val kneeFactor = if (ratio < 0.24f) {
+            ((ratio - 0.10f) / 0.14f).coerceIn(0f, 1f)
         } else 1f
         val normalized = channel / 255.0
         val gammaCorrected = normalized.pow(gamma) * kneeFactor

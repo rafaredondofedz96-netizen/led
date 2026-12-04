@@ -21,55 +21,39 @@ private val Context.symphonyDataStore: DataStore<Preferences> by preferencesData
 )
 
 enum class CoverSyncStyle(val id: String, val label: String, val description: String) {
-    PRIMARY_BREATHING(
-        "primary_pulse",
-        "Pulso Principal",
-        "Color principal cambiando de intensidad progresivamente",
+    LATIDO(
+        "latido",
+        "Latido (1 Color)",
+        "Sube y baja la intensidad progresivamente con el color elegido de la canción",
     ),
-    SOLID_PRIMARY(
-        "solid",
-        "Principal Fijo",
-        "Color principal estable con transición suave al cambiar canción",
+    FLUJO_SUAVE(
+        "flujo_suave",
+        "Flujo Suave",
+        "Transición progresiva y fluida sin saltos entre los colores neón de la portada",
     ),
-    DUAL_BREATHING(
-        "dual",
-        "Onda 2 Colores",
-        "Fluye progresivamente entre el color principal y secundario",
-    ),
-    TRI_PALETTE_FLOW(
-        "tri_flow",
-        "Flujo 3 Colores",
-        "Recorre suavemente los 3 colores predominantes de la portada",
-    ),
-    DUAL_ZONES(
-        "zones",
-        "Tiras / Pies Dual",
-        "Color principal en tiras y secundario en reposapiés / segundo controlador",
-    ),
-    HEARTBEAT_GLOW(
-        "heartbeat",
-        "Latido Suave",
-        "Doble pulso progresivo elegante sin flashes sobre el tono principal",
-    ),
-    AURORA_MIX(
-        "aurora",
-        "Aurora Portada",
-        "Cruza suavemente tiras y reposapiés entre principal, secundario y acento",
-    ),
-    SPECTRUM_DRIFT(
-        "drift",
-        "Brisa Neón",
-        "Respira suavemente con matiz armónico sin cambios bruscos",
-    ),
-    NIGHT_CRUISE(
-        "night",
-        "Conducción Nocturna",
-        "Brillo suavizado anti-reflejos con transición lenta para conducir de noche",
+    FIJO(
+        "fijo",
+        "Color Fijo",
+        "Mantiene el color seleccionado estable con cambio suave entre canciones",
     );
 
     companion object {
-        fun fromId(id: String?): CoverSyncStyle =
-            entries.firstOrNull { it.id == id } ?: PRIMARY_BREATHING
+        fun fromId(id: String?): CoverSyncStyle = when (id) {
+            "fijo", "solid" -> FIJO
+            "flujo_suave", "tri_flow", "dual", "aurora", "drift", "zones", "night" -> FLUJO_SUAVE
+            else -> LATIDO
+        }
+    }
+}
+
+enum class PulseWaveform(val id: String, val label: String, val description: String) {
+    SMOOTH_WAVE("wave", "Onda Suave", "Subida y bajada progresiva continua"),
+    DOUBLE_HEARTBEAT("double", "Latido Doble", "Doble pulso rítmico tipo corazón sin cortes"),
+    DEEP_BREATH("breath", "Respiración", "Sube suave, sostiene arriba y baja profundo");
+
+    companion object {
+        fun fromId(id: String?): PulseWaveform =
+            entries.firstOrNull { it.id == id } ?: SMOOTH_WAVE
     }
 }
 
@@ -95,13 +79,18 @@ data class SavedAppPrefs(
     val powerOn: Boolean = true,
     val brightness: Int = 85,
     val effectSpeed: Int = 55,
-    val transitionSpeed: Int = 45,
-    val pulseMinBrightness: Int = 35,
+    val transitionSpeed: Int = 50,
+    val colorSmoothingSpeed: Int = 38,
+    val pulseMinBrightness: Int = 12,
+    val pulseWaveform: PulseWaveform = PulseWaveform.SMOOTH_WAVE,
+    val flowThreeColors: Boolean = true,
+    val flowPulseDepth: Int = 15,
+    val trackColorSlots: Map<String, Int> = emptyMap(),
     val syncEnabled: Boolean = true,
-    val coverSyncStyle: CoverSyncStyle = CoverSyncStyle.PRIMARY_BREATHING,
-    val manualColorArgb: Int = 0xFF00E5FF.toInt(),
+    val coverSyncStyle: CoverSyncStyle = CoverSyncStyle.LATIDO,
+    val manualColorArgb: Int = 0xFF00E1FF.toInt(),
     val manualEffectActive: Boolean = false,
-    val lastLiveLedArgb: Int = 0xFF00E5FF.toInt(),
+    val lastLiveLedArgb: Int = 0xFF00E1FF.toInt(),
     val activeEffectIndex: Int = 0,
     val pollIntervalMs: Long = 1200L,
     val autoConnectBle: Boolean = true,
@@ -141,7 +130,12 @@ class PrefsStore(context: Context) {
         val BRIGHTNESS = intPreferencesKey("led_brightness")
         val SPEED = intPreferencesKey("led_speed")
         val TRANSITION_SPEED = intPreferencesKey("transition_speed")
+        val COLOR_SMOOTHING_SPEED = intPreferencesKey("color_smoothing_speed")
         val PULSE_MIN_BRIGHTNESS = intPreferencesKey("pulse_min_brightness")
+        val PULSE_WAVEFORM = stringPreferencesKey("pulse_waveform")
+        val FLOW_THREE_COLORS = booleanPreferencesKey("flow_three_colors")
+        val FLOW_PULSE_DEPTH = intPreferencesKey("flow_pulse_depth")
+        val TRACK_COLOR_SLOTS_SET = stringSetPreferencesKey("track_color_slots_set")
         val SYNC_ENABLED = booleanPreferencesKey("sync_enabled")
         val COVER_SYNC_STYLE = stringPreferencesKey("cover_sync_style")
         val MANUAL_COLOR = intPreferencesKey("manual_color_rgb")
@@ -189,6 +183,8 @@ class PrefsStore(context: Context) {
             else entry.substring(0, idx) to ColorOrder.fromId(entry.substring(idx + 1))
         }.toMap()
 
+        val trackSlots = decodeTrackColorSlots(p[Keys.TRACK_COLOR_SLOTS_SET].orEmpty())
+
         SavedAppPrefs(
             clientId = p[Keys.CLIENT_ID] ?: "",
             clientSecret = p[Keys.CLIENT_SECRET] ?: "",
@@ -204,15 +200,20 @@ class PrefsStore(context: Context) {
             pureLedCalibration = p[Keys.PURE_LED_CAL] ?: true,
             stripBalancePercent = (p[Keys.STRIP_BALANCE_PERCENT] ?: 65).coerceIn(0, 100),
             powerOn = p[Keys.POWER_ON] ?: true,
-            brightness = (p[Keys.BRIGHTNESS] ?: 85).coerceIn(5, 100),
+            brightness = (p[Keys.BRIGHTNESS] ?: 85).coerceIn(10, 100),
             effectSpeed = (p[Keys.SPEED] ?: 55).coerceIn(5, 100),
-            transitionSpeed = (p[Keys.TRANSITION_SPEED] ?: 45).coerceIn(5, 100),
-            pulseMinBrightness = (p[Keys.PULSE_MIN_BRIGHTNESS] ?: 35).coerceIn(15, 85),
+            transitionSpeed = (p[Keys.TRANSITION_SPEED] ?: 50).coerceIn(5, 100),
+            colorSmoothingSpeed = (p[Keys.COLOR_SMOOTHING_SPEED] ?: 38).coerceIn(5, 100),
+            pulseMinBrightness = (p[Keys.PULSE_MIN_BRIGHTNESS] ?: 12).coerceIn(5, 75),
+            pulseWaveform = PulseWaveform.fromId(p[Keys.PULSE_WAVEFORM]),
+            flowThreeColors = p[Keys.FLOW_THREE_COLORS] ?: true,
+            flowPulseDepth = (p[Keys.FLOW_PULSE_DEPTH] ?: 15).coerceIn(0, 65),
+            trackColorSlots = trackSlots,
             syncEnabled = p[Keys.SYNC_ENABLED] ?: true,
             coverSyncStyle = CoverSyncStyle.fromId(p[Keys.COVER_SYNC_STYLE]),
-            manualColorArgb = p[Keys.MANUAL_COLOR] ?: 0xFF00E5FF.toInt(),
+            manualColorArgb = p[Keys.MANUAL_COLOR] ?: 0xFF00E1FF.toInt(),
             manualEffectActive = p[Keys.MANUAL_EFFECT_ACTIVE] ?: false,
-            lastLiveLedArgb = p[Keys.LAST_LIVE_LED] ?: (p[Keys.MANUAL_COLOR] ?: 0xFF00E5FF.toInt()),
+            lastLiveLedArgb = p[Keys.LAST_LIVE_LED] ?: (p[Keys.MANUAL_COLOR] ?: 0xFF00E1FF.toInt()),
             activeEffectIndex = p[Keys.ACTIVE_EFFECT] ?: 0,
             pollIntervalMs = (p[Keys.POLL_INTERVAL] ?: 1200L).coerceIn(800L, 5000L),
             autoConnectBle = p[Keys.AUTO_CONNECT_BLE] ?: true,
@@ -273,7 +274,6 @@ class PrefsStore(context: Context) {
     suspend fun addSavedBleDevice(address: String, name: String) {
         dataStore.edit { p ->
             val current = p[Keys.BLE_DEVICES_SET]?.toMutableSet() ?: mutableSetOf()
-            // Migrate legacy single device if present
             val legacyAddr = p[Keys.BLE_ADDRESS]
             val legacyName = p[Keys.BLE_NAME]
             if (!legacyAddr.isNullOrBlank() && current.none { it.startsWith("$legacyAddr|") }) {
@@ -342,7 +342,7 @@ class PrefsStore(context: Context) {
     }
 
     suspend fun setBrightness(brightness: Int) {
-        dataStore.edit { it[Keys.BRIGHTNESS] = brightness.coerceIn(5, 100) }
+        dataStore.edit { it[Keys.BRIGHTNESS] = brightness.coerceIn(10, 100) }
     }
 
     suspend fun setEffectSpeed(speed: Int) {
@@ -353,8 +353,36 @@ class PrefsStore(context: Context) {
         dataStore.edit { it[Keys.TRANSITION_SPEED] = speed.coerceIn(5, 100) }
     }
 
+    suspend fun setColorSmoothingSpeed(speed: Int) {
+        dataStore.edit { it[Keys.COLOR_SMOOTHING_SPEED] = speed.coerceIn(5, 100) }
+    }
+
     suspend fun setPulseMinBrightness(minPercent: Int) {
-        dataStore.edit { it[Keys.PULSE_MIN_BRIGHTNESS] = minPercent.coerceIn(15, 85) }
+        dataStore.edit { it[Keys.PULSE_MIN_BRIGHTNESS] = minPercent.coerceIn(5, 75) }
+    }
+
+    suspend fun setPulseWaveform(waveform: PulseWaveform) {
+        dataStore.edit { it[Keys.PULSE_WAVEFORM] = waveform.id }
+    }
+
+    suspend fun setFlowThreeColors(threeColors: Boolean) {
+        dataStore.edit { it[Keys.FLOW_THREE_COLORS] = threeColors }
+    }
+
+    suspend fun setFlowPulseDepth(depthPercent: Int) {
+        dataStore.edit { it[Keys.FLOW_PULSE_DEPTH] = depthPercent.coerceIn(0, 65) }
+    }
+
+    suspend fun setTrackColorSlot(trackKey: String, slot: Int) {
+        val cleanKey = trackKey.trim()
+        if (cleanKey.isBlank()) return
+        val clampedSlot = slot.coerceIn(0, 2)
+        dataStore.edit { p ->
+            val currentMap = decodeTrackColorSlots(p[Keys.TRACK_COLOR_SLOTS_SET].orEmpty()).toMutableMap()
+            currentMap.remove(cleanKey)
+            currentMap[cleanKey] = clampedSlot
+            p[Keys.TRACK_COLOR_SLOTS_SET] = encodeTrackColorSlots(currentMap)
+        }
     }
 
     suspend fun setSyncEnabled(enabled: Boolean) {
@@ -403,5 +431,33 @@ class PrefsStore(context: Context) {
 
     suspend fun saveGithubRepo(repo: String) {
         dataStore.edit { it[Keys.GITHUB_REPO] = repo.trim() }
+    }
+
+    companion object {
+        private const val MAX_TRACK_SLOTS = 250
+
+        fun decodeTrackColorSlots(raw: Set<String>): Map<String, Int> {
+            val map = LinkedHashMap<String, Int>()
+            raw.forEach { entry ->
+                val sep = entry.lastIndexOf('|')
+                if (sep > 0) {
+                    val key = entry.substring(0, sep)
+                    val slot = entry.substring(sep + 1).toIntOrNull()
+                    if (slot != null && slot in 0..2) {
+                        map[key] = slot
+                    }
+                }
+            }
+            return map
+        }
+
+        fun encodeTrackColorSlots(map: Map<String, Int>): Set<String> {
+            val trimmedEntries = if (map.size > MAX_TRACK_SLOTS) {
+                map.entries.toList().takeLast(MAX_TRACK_SLOTS)
+            } else {
+                map.entries.toList()
+            }
+            return trimmedEntries.map { "${it.key}|${it.value.coerceIn(0, 2)}" }.toSet()
+        }
     }
 }

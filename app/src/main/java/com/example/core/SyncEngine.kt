@@ -1,12 +1,15 @@
 package com.example.core
 
+import android.app.ActivityOptions
+import android.app.PendingIntent
 import android.bluetooth.BluetoothAdapter
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import com.example.MainActivity
 import com.example.ble.BleUiState
 import com.example.ble.ColorOrder
@@ -15,6 +18,7 @@ import com.example.ble.ProtocolProfile
 import com.example.ble.SymphonyBleManager
 import com.example.data.CoverSyncStyle
 import com.example.data.PrefsStore
+import com.example.data.PulseWaveform
 import com.example.data.SavedAppPrefs
 import com.example.service.SymphonySyncService
 import com.example.spotify.AlbumPaletteExtractor
@@ -39,13 +43,15 @@ import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.pow
 import kotlin.math.roundToInt
-import kotlin.math.sign
 
 data class LivePlaybackState(
     val track: SpotifyTrack? = null,
     val palette: CoverPalette = CoverPalette.Default,
-    val liveLedArgb: Int = 0xFF00E5FF.toInt(),
+    val activePaletteSlot: Int = 0,
+    val liveLedArgb: Int = 0xFF00E1FF.toInt(),
     val liveBrightnessPercent: Int = 85,
     val spotifyStatusMessage: String? = null,
     val isAuthBusy: Boolean = false,
@@ -98,6 +104,7 @@ class SyncEngine(
     private var lastAutoLaunchElapsedMs: Long = 0L
 
     init {
+        DiagnosticLogger.log("SYNC", "SyncEngine iniciado (uptime=${SystemClock.elapsedRealtime()}ms)")
         scope.launch {
             prefsStore.prefsFlow.collectLatest { saved ->
                 _prefs.value = saved
@@ -141,6 +148,7 @@ class SyncEngine(
 
                 if (newlyConnected.isNotEmpty()) {
                     val saved = _prefs.value
+                    DiagnosticLogger.log("BLE", "Controladores conectados: ${newlyConnected.joinToString()}")
                     restoreSavedConfigurationToControllers(saved)
                     syncForegroundServiceState()
                 }
@@ -161,11 +169,11 @@ class SyncEngine(
         bleManager.sendPowerAll(saved.powerOn)
         if (!saved.powerOn) return
 
-        delay(380L)
+        delay(360L)
         bleManager.sendControlPacketsAll { profile ->
             LedProtocol.buildBrightnessPackets(profile, saved.brightness)
         }
-        delay(260L)
+        delay(220L)
 
         val targetColor = when {
             saved.syncEnabled -> if (_playback.value.track != null) _playback.value.liveLedArgb else saved.lastLiveLedArgb
@@ -260,7 +268,7 @@ class SyncEngine(
         }
 
         val shouldRunSmoothSync = saved.powerOn &&
-            (saved.syncEnabled || saved.coverSyncStyle != CoverSyncStyle.SOLID_PRIMARY)
+            (saved.syncEnabled || saved.coverSyncStyle != CoverSyncStyle.FIJO)
         if (shouldRunSmoothSync && animationJob?.isActive != true) {
             startCoverAnimationLoop()
         } else if (!shouldRunSmoothSync) {
@@ -281,6 +289,11 @@ class SyncEngine(
         )
     }
 
+    private fun trackStorageKey(track: SpotifyTrack?): String? {
+        track ?: return null
+        return track.id.takeIf { it.isNotBlank() } ?: "${track.title}|${track.artist}"
+    }
+
     private fun startSpotifyPollingLoop() {
         pollJob?.cancel()
         pollJob = scope.launch {
@@ -295,21 +308,32 @@ class SyncEngine(
                         val isNewTrack = key != lastTrackKey
 
                         var updatedPalette = _playback.value.palette
+                        var updatedSlot = _playback.value.activePaletteSlot
                         if (isNewTrack) {
                             lastTrackKey = key
                             val coverUrl = track.coverThumbUrl ?: track.coverLargeUrl
                             if (!coverUrl.isNullOrBlank() && coverUrl != lastCoverUrl) {
                                 lastCoverUrl = coverUrl
                                 updatedPalette = spotifyRepository.extractPaletteFromCoverUrl(coverUrl)
-                                prefsStore.setLastLiveLedArgb(updatedPalette.primaryArgb)
                             }
+                            val tKey = trackStorageKey(track)
+                            updatedSlot = if (tKey != null) (saved.trackColorSlots[tKey] ?: 0) else 0
+                            val chosenColor = updatedPalette.colorForSlot(updatedSlot)
+                            prefsStore.setLastLiveLedArgb(chosenColor)
+                            DiagnosticLogger.log(
+                                "COLOR",
+                                "Track '${track.title}' slot=$updatedSlot -> " +
+                                    "P=${hex6(updatedPalette.primaryArgb)} " +
+                                    "S=${hex6(updatedPalette.secondaryArgb)} " +
+                                    "A=${hex6(updatedPalette.accentArgb)}",
+                            )
                         }
 
-                        // Only update track & target palette; smooth loop glides progressively without snaps or flashes
                         _playback.update {
                             it.copy(
                                 track = track,
                                 palette = updatedPalette,
+                                activePaletteSlot = updatedSlot,
                                 spotifyStatusMessage = if (track.isPlaying) null else "En pausa en Spotify",
                             )
                         }
@@ -346,8 +370,10 @@ class SyncEngine(
     }
 
     /**
-     * Unified smooth transition + progressive intensity engine (~5.2 Hz, 190ms pacing
-     * aligned with the serialized lockstep 7B+7E BLE dispatcher).
+     * Silky-smooth ~8 Hz (125ms) Neon transition & Latido intensity engine:
+     * - Uses perceptual shortest-path HSV interpolation so Red -> Orange -> Yellow never jumps.
+     * - LATIDO supports 3 clean pulse curves (Onda Suave, Latido Doble, Respiración) with deep dynamic range.
+     * - FLUJO_SUAVE smoothly morphs across 2 or 3 Neon cover colors with optional gentle breathing.
      */
     private fun startCoverAnimationLoop() {
         animationJob?.cancel()
@@ -357,18 +383,20 @@ class SyncEngine(
             var smoothedSecondary = _playback.value.palette.secondaryArgb
             var smoothedAccent = _playback.value.palette.accentArgb
             var lastSentPrimary = 0
-            var lastSentSecondary = 0
             var lastSentBrightness = -1f
-            var lastSentDualZones = false
+            var hasSentInitial = false
 
             while (isActive) {
                 val saved = _prefs.value
-                if (!saved.powerOn || (!saved.syncEnabled && saved.coverSyncStyle == CoverSyncStyle.SOLID_PRIMARY)) {
+                if (!saved.powerOn || (!saved.syncEnabled && saved.coverSyncStyle == CoverSyncStyle.FIJO)) {
                     break
                 }
 
                 val pal = _playback.value.palette
                 val hasTrack = _playback.value.track != null
+                val chosenSlot = _playback.value.activePaletteSlot
+
+                val targetSelectedColor: Int
                 val targetPrimary: Int
                 val targetSecondary: Int
                 val targetAccent: Int
@@ -376,93 +404,75 @@ class SyncEngine(
                     targetPrimary = if (hasTrack) pal.primaryArgb else saved.lastLiveLedArgb
                     targetSecondary = pal.secondaryArgb
                     targetAccent = pal.accentArgb
+                    targetSelectedColor = if (hasTrack) pal.colorForSlot(chosenSlot) else saved.lastLiveLedArgb
                 } else {
                     targetPrimary = saved.manualColorArgb
-                    targetSecondary = shiftHueGentle(saved.manualColorArgb, 55f)
-                    targetAccent = shiftHueGentle(saved.manualColorArgb, -55f)
+                    targetSecondary = shiftHueNeon(saved.manualColorArgb, 55f)
+                    targetAccent = shiftHueNeon(saved.manualColorArgb, -55f)
+                    targetSelectedColor = saved.manualColorArgb
                 }
 
-                // Progressive easing factor controlled by saved.transitionSpeed (5..100)
-                val easeFraction = 0.08f + (saved.transitionSpeed / 100f) * 0.24f
-                smoothedPrimary = easeRgbSmooth(smoothedPrimary, targetPrimary, easeFraction)
-                smoothedSecondary = easeRgbSmooth(smoothedSecondary, targetSecondary, easeFraction)
-                smoothedAccent = easeRgbSmooth(smoothedAccent, targetAccent, easeFraction)
+                // Smooth color glide rate (controlled by colorSmoothingSpeed 5..100)
+                val colorEase = 0.04f + (saved.colorSmoothingSpeed / 100f) * 0.22f
+                smoothedPrimary = AlbumPaletteExtractor.lerpHsvSmooth(smoothedPrimary, targetPrimary, colorEase)
+                smoothedSecondary = AlbumPaletteExtractor.lerpHsvSmooth(smoothedSecondary, targetSecondary, colorEase)
+                smoothedAccent = AlbumPaletteExtractor.lerpHsvSmooth(smoothedAccent, targetAccent, colorEase)
 
-                val waveT = ((1.0 - cos(phase * 2.0 * PI)) * 0.5).toFloat()
-                val waveShifted = ((1.0 - cos(((phase + 0.35f) % 1f) * 2.0 * PI)) * 0.5).toFloat()
-                val minFloor = (saved.pulseMinBrightness / 100f).coerceIn(0.15f, 0.85f)
-                val maxBrightness = saved.brightness.toFloat()
+                val selectedSmooth = when (chosenSlot) {
+                    1 -> smoothedSecondary
+                    2 -> smoothedAccent
+                    else -> smoothedPrimary
+                }
+                // Extra direct smooth step so tapping a chip morphs directly toward targetSelectedColor smoothly
+                val directSlotColor = AlbumPaletteExtractor.lerpHsvSmooth(
+                    _playback.value.liveLedArgb,
+                    targetSelectedColor,
+                    colorEase,
+                )
+
+                val minFloor = (saved.pulseMinBrightness / 100f).coerceIn(0.05f, 0.75f)
+                val maxBrightness = saved.brightness.toFloat().coerceIn(10f, 100f)
                 val isPlaying = _playback.value.track?.isPlaying != false
 
-                var outPrimary = smoothedPrimary
-                var outSecondary = smoothedPrimary
-                var dualSplit = false
-                var outBrightness = maxBrightness
+                val outPrimary: Int
+                val outBrightness: Float
 
                 when (saved.coverSyncStyle) {
-                    CoverSyncStyle.PRIMARY_BREATHING -> {
-                        outPrimary = smoothedPrimary
-                        outBrightness = maxBrightness * (minFloor + (1f - minFloor) * waveT)
-                    }
-
-                    CoverSyncStyle.SOLID_PRIMARY -> {
-                        outPrimary = smoothedPrimary
-                        outBrightness = maxBrightness
-                    }
-
-                    CoverSyncStyle.DUAL_BREATHING -> {
-                        outPrimary = AlbumPaletteExtractor.lerpRgb(smoothedPrimary, smoothedSecondary, waveT)
-                        val softFloor = minFloor.coerceAtLeast(0.62f)
-                        outBrightness = maxBrightness * (softFloor + (1f - softFloor) * waveT)
-                    }
-
-                    CoverSyncStyle.TRI_PALETTE_FLOW -> {
-                        val seg = (phase * 3f) % 3f
-                        val idx = seg.toInt()
-                        val localFrac = ((1.0 - cos((seg - idx) * PI)) * 0.5).toFloat()
-                        outPrimary = when (idx) {
-                            0 -> AlbumPaletteExtractor.lerpRgb(smoothedPrimary, smoothedSecondary, localFrac)
-                            1 -> AlbumPaletteExtractor.lerpRgb(smoothedSecondary, smoothedAccent, localFrac)
-                            else -> AlbumPaletteExtractor.lerpRgb(smoothedAccent, smoothedPrimary, localFrac)
+                    CoverSyncStyle.LATIDO -> {
+                        outPrimary = if (chosenSlot == 0 && !saved.syncEnabled) {
+                            smoothedPrimary
+                        } else {
+                            AlbumPaletteExtractor.lerpHsvSmooth(selectedSmooth, directSlotColor, 0.5f)
                         }
-                        val softFloor = minFloor.coerceAtLeast(0.68f)
-                        outBrightness = maxBrightness * (softFloor + (1f - softFloor) * waveT)
+                        val envelope = computePulseEnvelope(phase, saved.pulseWaveform)
+                        val perceptual = envelope.pow(1.22f)
+                        outBrightness = (maxBrightness * (minFloor + (1f - minFloor) * perceptual))
+                            .coerceIn(5f, 100f)
                     }
 
-                    CoverSyncStyle.DUAL_ZONES -> {
-                        dualSplit = true
-                        outPrimary = smoothedPrimary
-                        outSecondary = smoothedSecondary
-                        outBrightness = maxBrightness * (minFloor + (1f - minFloor) * waveT)
+                    CoverSyncStyle.FLUJO_SUAVE -> {
+                        outPrimary = if (saved.flowThreeColors) {
+                            val seg = (phase * 3f) % 3f
+                            val idx = seg.toInt()
+                            val localT = ((1.0 - cos((seg - idx) * PI)) * 0.5).toFloat()
+                            when (idx) {
+                                0 -> AlbumPaletteExtractor.lerpHsvSmooth(smoothedPrimary, smoothedSecondary, localT)
+                                1 -> AlbumPaletteExtractor.lerpHsvSmooth(smoothedSecondary, smoothedAccent, localT)
+                                else -> AlbumPaletteExtractor.lerpHsvSmooth(smoothedAccent, smoothedPrimary, localT)
+                            }
+                        } else {
+                            val wave2 = ((1.0 - cos(phase * 2.0 * PI)) * 0.5).toFloat()
+                            AlbumPaletteExtractor.lerpHsvSmooth(smoothedPrimary, smoothedSecondary, wave2)
+                        }
+                        val breathDepth = (saved.flowPulseDepth / 100f).coerceIn(0f, 0.65f)
+                        val waveB = ((1.0 - cos(phase * 2.0 * PI)) * 0.5).toFloat()
+                        val factor = 1f - breathDepth + (breathDepth * waveB)
+                        outBrightness = (maxBrightness * factor).coerceIn(5f, 100f)
                     }
 
-                    CoverSyncStyle.HEARTBEAT_GLOW -> {
-                        val mainPulse = ((1.0 - cos(phase * 2.0 * PI)) * 0.5).toFloat()
-                        val secondSwell = ((1.0 - cos(((phase * 2f) % 1f) * 2.0 * PI)) * 0.5).toFloat()
-                        val envelope = (mainPulse * 0.65f + secondSwell * 0.35f).coerceIn(0f, 1f)
-                        outPrimary = AlbumPaletteExtractor.lerpRgb(smoothedPrimary, smoothedAccent, envelope * 0.25f)
-                        outBrightness = maxBrightness * (minFloor + (1f - minFloor) * envelope)
-                    }
-
-                    CoverSyncStyle.AURORA_MIX -> {
-                        dualSplit = true
-                        outPrimary = AlbumPaletteExtractor.lerpRgb(smoothedPrimary, smoothedAccent, waveT)
-                        outSecondary = AlbumPaletteExtractor.lerpRgb(smoothedSecondary, smoothedPrimary, waveShifted)
-                        val softFloor = minFloor.coerceAtLeast(0.60f)
-                        outBrightness = maxBrightness * (softFloor + (1f - softFloor) * waveT)
-                    }
-
-                    CoverSyncStyle.SPECTRUM_DRIFT -> {
-                        val driftDeg = (waveT - 0.5f) * 36f
-                        outPrimary = shiftHueGentle(smoothedPrimary, driftDeg)
-                        outBrightness = maxBrightness * (minFloor + (1f - minFloor) * waveT)
-                    }
-
-                    CoverSyncStyle.NIGHT_CRUISE -> {
-                        outPrimary = AlbumPaletteExtractor.lerpRgb(smoothedPrimary, smoothedSecondary, waveT * 0.45f)
-                        val nightCap = maxBrightness.coerceAtMost(60f)
-                        val depth = 0.55f + 0.45f * waveT
-                        outBrightness = (nightCap * depth).coerceAtLeast(10f)
+                    CoverSyncStyle.FIJO -> {
+                        outPrimary = AlbumPaletteExtractor.lerpHsvSmooth(selectedSmooth, directSlotColor, 0.5f)
+                        outBrightness = maxBrightness
                     }
                 }
 
@@ -475,21 +485,19 @@ class SyncEngine(
                 }
 
                 val shouldDispatch = bleState.value.isConnected && (
-                    lastSentDualZones != dualSplit ||
-                        colorDelta(outPrimary, lastSentPrimary) >= 5 ||
-                        (dualSplit && colorDelta(outSecondary, lastSentSecondary) >= 5) ||
-                        abs(outBrightness - lastSentBrightness) >= 1.8f
+                    !hasSentInitial ||
+                        colorDelta(outPrimary, lastSentPrimary) >= 2 ||
+                        abs(outBrightness - lastSentBrightness) >= 0.8f
                     )
 
                 if (shouldDispatch) {
+                    hasSentInitial = true
                     lastSentPrimary = outPrimary
-                    lastSentSecondary = outSecondary
                     lastSentBrightness = outBrightness
-                    lastSentDualZones = dualSplit
                     bleManager.sendLiveColors(
                         primaryArgb = outPrimary,
-                        secondaryArgb = outSecondary,
-                        dualZoneSplit = dualSplit,
+                        secondaryArgb = outPrimary,
+                        dualZoneSplit = false,
                         brightnessPercent = outBrightnessInt,
                         defaultColorOrder = saved.colorOrder,
                         pureLedCalibration = saved.pureLedCalibration,
@@ -497,44 +505,58 @@ class SyncEngine(
                     )
                 }
 
-                val speedFactor = if (saved.coverSyncStyle == CoverSyncStyle.NIGHT_CRUISE) 0.5f else 1f
-                val playPace = if (isPlaying) 1.0f else 0.75f
-                val phaseStep = (0.024f + (saved.transitionSpeed / 100f) * 0.056f) * speedFactor * playPace
-                phase = (phase + phaseStep) % 1f
-                delay(260L)
+                val playPace = if (isPlaying) 1.0f else 0.72f
+                val baseRate = when (saved.coverSyncStyle) {
+                    CoverSyncStyle.LATIDO -> 0.012f + (saved.transitionSpeed / 100f) * 0.036f
+                    CoverSyncStyle.FLUJO_SUAVE -> 0.004f + (saved.transitionSpeed / 100f) * 0.018f
+                    CoverSyncStyle.FIJO -> 0.010f
+                }
+                phase = (phase + baseRate * playPace) % 1f
+                delay(125L)
             }
         }
     }
 
-    private fun easeRgbSmooth(current: Int, target: Int, fraction: Float): Int {
-        if (current == target) return target
-        val cr = (current shr 16) and 0xFF
-        val cg = (current shr 8) and 0xFF
-        val cb = current and 0xFF
-        val tr = (target shr 16) and 0xFF
-        val tg = (target shr 8) and 0xFF
-        val tb = target and 0xFF
+    /**
+     * Smooth mathematical pulse curves with zero discontinuities.
+     */
+    fun computePulseEnvelope(phase: Float, waveform: PulseWaveform): Float {
+        val p = ((phase % 1f) + 1f) % 1f
+        return when (waveform) {
+            PulseWaveform.SMOOTH_WAVE -> {
+                ((1.0 - cos(p * 2.0 * PI)) * 0.5).toFloat().coerceIn(0f, 1f)
+            }
 
-        fun stepChannel(c: Int, t: Int): Int {
-            val diff = t - c
-            if (diff == 0) return c
-            val step = (diff * fraction).roundToInt()
-            val moved = if (step == 0) diff.sign else step
-            return (c + moved).coerceIn(0, 255)
+            PulseWaveform.DOUBLE_HEARTBEAT -> {
+                // Realistic lub-dub double beat: peak1 @ 0.18, peak2 @ 0.38, smooth rest 0.55..1.0
+                val d1 = ((p - 0.18f) / 0.085f).toDouble()
+                val d2 = ((p - 0.39f) / 0.095f).toDouble()
+                val lub = exp(-d1 * d1)
+                val dub = 0.76 * exp(-d2 * d2)
+                maxOf(lub, dub).toFloat().coerceIn(0f, 1f)
+            }
+
+            PulseWaveform.DEEP_BREATH -> {
+                // Smooth rise 0.0..0.38, hold plateau 0.38..0.52, slow exhale 0.52..1.0
+                when {
+                    p < 0.38f -> {
+                        val u = p / 0.38f
+                        ((1.0 - cos(u * PI)) * 0.5).toFloat()
+                    }
+                    p < 0.52f -> 1f
+                    else -> {
+                        val u = (p - 0.52f) / 0.48f
+                        ((1.0 + cos(u * PI)) * 0.5).toFloat()
+                    }
+                }.coerceIn(0f, 1f)
+            }
         }
-
-        return AndroidColor.rgb(
-            stepChannel(cr, tr),
-            stepChannel(cg, tg),
-            stepChannel(cb, tb),
-        )
     }
 
-    private fun shiftHueGentle(argb: Int, deltaDeg: Float): Int {
+    private fun shiftHueNeon(argb: Int, deltaDeg: Float): Int {
         val hsv = FloatArray(3)
-        AndroidColor.colorToHSV(argb, hsv)
-        hsv[0] = ((hsv[0] + deltaDeg) % 360f + 360f) % 360f
-        return AndroidColor.HSVToColor(hsv)
+        AlbumPaletteExtractor.rgbToHsv((argb shr 16) and 0xFF, (argb shr 8) and 0xFF, argb and 0xFF, hsv)
+        return AlbumPaletteExtractor.nearestNeonAnchor(hsv[0] + deltaDeg)
     }
 
     private fun colorDelta(a: Int, b: Int): Int {
@@ -543,6 +565,8 @@ class SyncEngine(
         val db = abs((a and 0xFF) - (b and 0xFF))
         return dr + dg + db
     }
+
+    private fun hex6(argb: Int): String = String.format("#%06X", 0xFFFFFF and argb)
 
     fun setActivityVisible(visible: Boolean) {
         isActivityVisible = visible
@@ -558,6 +582,7 @@ class SyncEngine(
     }
 
     fun onCarAccOff() {
+        DiagnosticLogger.log("BOOT", "ACC_OFF detectado -> preparando próximo arranque")
         lastScreenOffElapsedMs = SystemClock.elapsedRealtime()
         autoOpenHandledForCurrentWake = false
         retryLaunchJob?.cancel()
@@ -584,9 +609,9 @@ class SyncEngine(
         }
     }
 
-    fun onScreenOrUserWake(onComplete: (() -> Unit)? = null) {
+    fun onScreenOrUserWake(reason: String = "screen_on", onComplete: (() -> Unit)? = null) {
         val sleptLongEnough = lastScreenOffElapsedMs > 0L &&
-            (SystemClock.elapsedRealtime() - lastScreenOffElapsedMs) >= 90_000L
+            (SystemClock.elapsedRealtime() - lastScreenOffElapsedMs) >= 60_000L
         if (sleptLongEnough) {
             lastScreenOffElapsedMs = 0L
             autoOpenHandledForCurrentWake = false
@@ -594,7 +619,7 @@ class SyncEngine(
         val shouldOpen = sleptLongEnough && !isActivityVisible && !autoOpenHandledForCurrentWake
         onCarStartedEvent(
             triggerOpenUi = shouldOpen,
-            reason = "screen_on",
+            reason = reason,
             onComplete = onComplete,
         )
     }
@@ -608,7 +633,8 @@ class SyncEngine(
             try {
                 val isBootOrAccAction = reason.contains("BOOT", ignoreCase = true) ||
                     reason.contains("ACC", ignoreCase = true) ||
-                    reason.contains("POWERON", ignoreCase = true)
+                    reason.contains("POWERON", ignoreCase = true) ||
+                    reason.contains("USER_PRESENT", ignoreCase = true)
                 if (isBootOrAccAction) {
                     autoOpenHandledForCurrentWake = false
                 }
@@ -619,7 +645,11 @@ class SyncEngine(
                 bleManager.setDeviceOverrides(saved.deviceProfiles, saved.deviceColorOrders)
                 bleManager.refreshAdapterState()
 
-                // Start ForegroundService first so TS10 keeps BLE alive & permits activity launch cleanly
+                DiagnosticLogger.log(
+                    "BOOT",
+                    "CarStart reason=$reason open=$triggerOpenUi autoOpen=${saved.autoOpenOnCarStart} bt=${bleState.value.isBluetoothEnabled}",
+                )
+
                 syncForegroundServiceState(
                     savedOverride = saved,
                     forceKeepAliveForAutoConnect = saved.autoConnectBle && saved.savedBleDevices.isNotEmpty(),
@@ -638,10 +668,9 @@ class SyncEngine(
 
                 if (triggerOpenUi && saved.autoOpenOnCarStart && !autoOpenHandledForCurrentWake) {
                     if (isBootOrAccAction) {
-                        // Brief delay so TS10 home launcher finishes initial boot before we open over it
-                        delay(1400L)
+                        delay(1500L)
                     }
-                    launchMainActivityForCarStart(retryIfCovered = isBootOrAccAction)
+                    launchMainActivityForCarStart(retryIfCovered = true)
                 }
 
                 if (saved.autoConnectBle &&
@@ -660,10 +689,23 @@ class SyncEngine(
         }
     }
 
-    private fun launchMainActivityForCarStart(retryIfCovered: Boolean = false) {
+    fun simulateCarStartLaunchTest() {
+        DiagnosticLogger.log("BOOT", "Prueba manual de auto-inicio TS10 disparada")
+        autoOpenHandledForCurrentWake = false
+        lastAutoLaunchElapsedMs = 0L
+        scope.launch {
+            delay(400L)
+            launchMainActivityForCarStart(retryIfCovered = false, bypassVisibleCheck = true)
+        }
+    }
+
+    private fun launchMainActivityForCarStart(
+        retryIfCovered: Boolean = false,
+        bypassVisibleCheck: Boolean = false,
+    ) {
         val now = SystemClock.elapsedRealtime()
-        if (isActivityVisible || autoOpenHandledForCurrentWake) return
-        if (now - lastAutoLaunchElapsedMs < 25_000L) return
+        if (!bypassVisibleCheck && (isActivityVisible || autoOpenHandledForCurrentWake)) return
+        if (!bypassVisibleCheck && now - lastAutoLaunchElapsedMs < 20_000L) return
         lastAutoLaunchElapsedMs = now
         autoOpenHandledForCurrentWake = true
 
@@ -671,12 +713,42 @@ class SyncEngine(
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                    Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
             )
             putExtra("car_auto_start", true)
         }
-        runCatching {
-            appContext.startActivity(launchIntent)
+
+        val launchedViaPending = runCatching {
+            val pending = PendingIntent.getActivity(
+                appContext,
+                9101,
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val opts = ActivityOptions.makeBasic()
+                    .setPendingIntentCreatorBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                    )
+                pending.send(appContext, 0, null, null, null, null, opts.toBundle())
+            } else {
+                pending.send()
+            }
+            true
+        }.getOrElse { err ->
+            DiagnosticLogger.log("BOOT", "PendingIntent BAL fallback: ${err.message}")
+            false
+        }
+
+        if (!launchedViaPending) {
+            runCatching {
+                appContext.startActivity(launchIntent)
+            }.onFailure { err ->
+                DiagnosticLogger.log("BOOT", "startActivity falló: ${err.message}", isError = true)
+            }
+        } else {
+            DiagnosticLogger.log("BOOT", "MainActivity lanzada en primer plano (BAL)")
         }
 
         if (retryIfCovered) {
@@ -684,6 +756,7 @@ class SyncEngine(
             retryLaunchJob = scope.launch {
                 delay(2400L)
                 if (!isActivityVisible) {
+                    DiagnosticLogger.log("BOOT", "Reintentando apertura sobre launcher TS10…")
                     runCatching { appContext.startActivity(launchIntent) }
                 }
             }
@@ -740,6 +813,38 @@ class SyncEngine(
         }
     }
 
+    fun buildDiagnosticReport(): String {
+        val saved = _prefs.value
+        val ble = bleState.value
+        val pb = _playback.value
+        val hasOverlay = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(appContext)
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val isNoBattery = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+            pm?.isIgnoringBatteryOptimizations(appContext.packageName) == true
+
+        val devsSummary = ble.devicesByAddress.values.joinToString(" ; ") { d ->
+            val eff = bleManager.effectiveProfileForAddress(d.address, d.detectedProfile).id
+            val ord = saved.deviceColorOrders[d.address]?.id ?: "Global(${saved.colorOrder.id})"
+            "${d.name}(${d.address}) st=${d.status} uuid=${d.activeCharUuid?.take(8) ?: "-"} prof=$eff ord=$ord tx=${d.lastTxHex ?: "-"}"
+        }.ifBlank { "Ninguno conectado (guardados=${saved.savedBleDevices.size})" }
+
+        val palStr = "P=${hex6(pb.palette.primaryArgb)} S=${hex6(pb.palette.secondaryArgb)} A=${hex6(pb.palette.accentArgb)} slot=${pb.activePaletteSlot}"
+        val header = listOf(
+            "TS10 Permisos: BT_ON=${ble.isBluetoothEnabled} Overlay=$hasOverlay SinAhorro=$isNoBattery AutoOpen=${saved.autoOpenOnCarStart}",
+            "Estado LED: power=${saved.powerOn} sync=${saved.syncEnabled} modo=${saved.coverSyncStyle.id} onda=${saved.pulseWaveform.id}",
+            "Ajustes: brillo=${saved.brightness}% minPulso=${saved.pulseMinBrightness}% vel=${saved.transitionSpeed} suavColor=${saved.colorSmoothingSpeed} pureCal=${saved.pureLedCalibration} balTiras=${saved.stripBalancePercent}%",
+            "Color vivo: ${hex6(pb.liveLedArgb)} @ ${pb.liveBrightnessPercent}% | Paleta: $palStr",
+            "Track: ${pb.track?.title ?: "Ninguno"} (${pb.track?.id ?: "-"})",
+            "BLE Controladores: $devsSummary",
+        )
+        return DiagnosticLogger.buildFullReport(header)
+    }
+
+    fun clearDiagnosticLogs() {
+        DiagnosticLogger.clear()
+        DiagnosticLogger.log("SYNC", "Registro limpiado manualmente")
+    }
+
     // --- User Controls ---
 
     fun togglePower(on: Boolean) {
@@ -755,14 +860,14 @@ class SyncEngine(
     }
 
     fun setBrightness(percent: Int) {
-        val clamped = percent.coerceIn(5, 100)
+        val clamped = percent.coerceIn(10, 100)
         scope.launch {
             prefsStore.setBrightness(clamped)
             bleManager.sendControlPacketsAll { profile ->
                 LedProtocol.buildBrightnessPackets(profile, clamped)
             }
             if (_prefs.value.powerOn) {
-                delay(110L)
+                delay(90L)
                 val saved = _prefs.value
                 val color = if (saved.syncEnabled) _playback.value.liveLedArgb else saved.manualColorArgb
                 sendColorWithPrefs(color, saved.copy(brightness = clamped))
@@ -775,10 +880,10 @@ class SyncEngine(
             prefsStore.setSyncEnabled(enabled)
             val saved = _prefs.value
             if (enabled) {
-                val primary = _playback.value.palette.primaryArgb
-                _playback.update { it.copy(liveLedArgb = primary) }
+                val chosen = _playback.value.palette.colorForSlot(_playback.value.activePaletteSlot)
+                _playback.update { it.copy(liveLedArgb = chosen) }
                 if (saved.powerOn) {
-                    sendColorWithPrefs(primary, saved)
+                    sendColorWithPrefs(chosen, saved)
                 }
             } else if (saved.powerOn) {
                 sendColorWithPrefs(saved.manualColorArgb, saved)
@@ -786,11 +891,40 @@ class SyncEngine(
         }
     }
 
+    fun selectTrackColorSlot(slot: Int) {
+        val clampedSlot = slot.coerceIn(0, 2)
+        scope.launch {
+            val pb = _playback.value
+            val chosenArgb = pb.palette.colorForSlot(clampedSlot)
+            val trackKey = trackStorageKey(pb.track)
+            if (trackKey != null) {
+                prefsStore.setTrackColorSlot(trackKey, clampedSlot)
+                DiagnosticLogger.log("COLOR", "Guardado slot=$clampedSlot (${hex6(chosenArgb)}) para '${pb.track?.title}'")
+            }
+            prefsStore.setLastLiveLedArgb(chosenArgb)
+
+            val saved = _prefs.value
+            if (!saved.syncEnabled) {
+                if (saved.isSpotifyLoggedIn && pb.track != null) {
+                    prefsStore.setSyncEnabled(true)
+                } else {
+                    prefsStore.setManualColorArgb(chosenArgb)
+                }
+            }
+            _playback.update { it.copy(activePaletteSlot = clampedSlot, liveLedArgb = chosenArgb) }
+
+            if (saved.powerOn) {
+                sendColorWithPrefs(chosenArgb, saved)
+            }
+        }
+    }
+
     fun setCoverSyncStyle(style: CoverSyncStyle) {
         scope.launch {
             prefsStore.setCoverSyncStyle(style)
+            DiagnosticLogger.log("SYNC", "Modo cambiado a ${style.id}")
             val saved = _prefs.value.copy(coverSyncStyle = style)
-            if (saved.powerOn && !saved.syncEnabled && style == CoverSyncStyle.SOLID_PRIMARY) {
+            if (saved.powerOn && !saved.syncEnabled && style == CoverSyncStyle.FIJO) {
                 _playback.update {
                     it.copy(
                         liveLedArgb = saved.manualColorArgb,
@@ -800,6 +934,25 @@ class SyncEngine(
                 sendColorWithPrefs(saved.manualColorArgb, saved)
             }
         }
+    }
+
+    fun setPulseWaveform(waveform: PulseWaveform) {
+        scope.launch {
+            prefsStore.setPulseWaveform(waveform)
+            DiagnosticLogger.log("SYNC", "Curva de latido -> ${waveform.id}")
+        }
+    }
+
+    fun setFlowThreeColors(threeColors: Boolean) {
+        scope.launch { prefsStore.setFlowThreeColors(threeColors) }
+    }
+
+    fun setFlowPulseDepth(depthPercent: Int) {
+        scope.launch { prefsStore.setFlowPulseDepth(depthPercent) }
+    }
+
+    fun setColorSmoothingSpeed(speed: Int) {
+        scope.launch { prefsStore.setColorSmoothingSpeed(speed) }
     }
 
     fun setManualColor(argb: Int) {

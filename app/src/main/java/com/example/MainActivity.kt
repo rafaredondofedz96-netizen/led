@@ -504,10 +504,17 @@ private fun ActiveTabContent(
             onTogglePower = viewModel::togglePower,
             onToggleSync = viewModel::setSyncEnabled,
             onSelectSyncStyle = viewModel::setCoverSyncStyle,
+            onSelectColorSlot = viewModel::selectTrackColorSlot,
+            onSelectPulseWaveform = viewModel::setPulseWaveform,
+            onSelectFlowThreeColors = viewModel::setFlowThreeColors,
+            onFlowPulseDepthChange = viewModel::setFlowPulseDepth,
+            onColorSmoothingChange = viewModel::setColorSmoothingSpeed,
             onBrightnessChange = viewModel::setBrightness,
             onTransitionSpeedChange = viewModel::setTransitionSpeed,
             onPulseMinChange = viewModel::setPulseMinBrightness,
             onManualColor = viewModel::setManualColor,
+            onBuildDiagnosticReport = viewModel::buildDiagnosticReport,
+            onClearDiagnosticLogs = viewModel::clearDiagnosticLogs,
             onNavigateTab = onNavigateTab,
         )
 
@@ -535,6 +542,9 @@ private fun ActiveTabContent(
             onEnableBluetoothNow = onEnableBluetoothNow,
             onRequestOverlayPermission = onRequestOverlayPermission,
             onRequestBatteryExemption = onRequestBatteryExemption,
+            onTestCarAutoStart = viewModel::simulateCarStartLaunchTest,
+            onBuildDiagnosticReport = viewModel::buildDiagnosticReport,
+            onClearDiagnosticLogs = viewModel::clearDiagnosticLogs,
         )
 
         AppTab.ACCOUNT -> SpotifyAccountScreen(
