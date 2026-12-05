@@ -134,15 +134,16 @@ object LedProtocol {
             val minC = minOf(r, g, b)
             val isNeutralWhite = (maxC - minC) < 28 && maxC > 160
             if (!isNeutralWhite && maxC > 0) {
-                val gamma = 1.50
+                val gamma = 1.40
                 r = calibrateChannel(r, maxC, gamma)
                 g = calibrateChannel(g, maxC, gamma)
                 b = calibrateChannel(b, maxC, gamma)
             }
         }
 
-        // Only apply anti-pink diode balance on genuinely saturated RED/CRIMSON hues where R strongly
-        // dominates BOTH G and B. Never alter whites, creams, yellows, greens, cyans, or blues.
+        // Only trim residual blue bleed (anti-pink) on genuinely saturated RED/CRIMSON hues.
+        // Green channel is left untouched so Red <-> Orange transitions stay silky-smooth and
+        // identical between 0x7B addressable strips and 0x7E door footwells.
         if (isAddressableStrip && stripBalancePercent > 0 && r > 0) {
             val maxC = maxOf(r, g, b)
             val minC = minOf(r, g, b)
@@ -155,11 +156,6 @@ object LedProtocol {
                 val bAtten = (1f - (bal * 0.78f)).coerceIn(0.15f, 1f)
                 b = (b * bAtten).roundToInt().coerceIn(0, 255)
                 if (b < (r * 0.14f * bal).roundToInt()) b = 0
-
-                if (r > g * 2) {
-                    val gAtten = (1f - (bal * 0.45f)).coerceIn(0.45f, 1f)
-                    g = (g * gAtten).roundToInt().coerceIn(0, 255)
-                }
             }
         }
 
@@ -178,7 +174,7 @@ object LedProtocol {
         }
     }
 
-    private fun calibrateChannel(channel: Int, maxChannel: Int, gamma: Double = 1.50): Int {
+    private fun calibrateChannel(channel: Int, maxChannel: Int, gamma: Double = 1.40): Int {
         if (channel == 0) return 0
         val ratio = channel.toFloat() / maxChannel.toFloat()
         if (ratio < 0.10f) return 0

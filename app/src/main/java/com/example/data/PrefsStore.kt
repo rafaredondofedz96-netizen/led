@@ -76,6 +76,7 @@ data class SavedAppPrefs(
     val deviceColorOrders: Map<String, ColorOrder> = emptyMap(),
     val pureLedCalibration: Boolean = true,
     val stripBalancePercent: Int = 65,
+    val ultraStableLongStrips: Boolean = true,
     val powerOn: Boolean = true,
     val brightness: Int = 85,
     val effectSpeed: Int = 55,
@@ -126,6 +127,7 @@ class PrefsStore(context: Context) {
         val DEVICE_COLOR_ORDERS_SET = stringSetPreferencesKey("device_color_orders_set")
         val PURE_LED_CAL = booleanPreferencesKey("led_pure_calibration")
         val STRIP_BALANCE_PERCENT = intPreferencesKey("strip_balance_percent")
+        val ULTRA_STABLE_LONG_STRIPS = booleanPreferencesKey("ultra_stable_long_strips")
         val POWER_ON = booleanPreferencesKey("led_power_on")
         val BRIGHTNESS = intPreferencesKey("led_brightness")
         val SPEED = intPreferencesKey("led_speed")
@@ -199,6 +201,7 @@ class PrefsStore(context: Context) {
             deviceColorOrders = devColorOrders,
             pureLedCalibration = p[Keys.PURE_LED_CAL] ?: true,
             stripBalancePercent = (p[Keys.STRIP_BALANCE_PERCENT] ?: 65).coerceIn(0, 100),
+            ultraStableLongStrips = p[Keys.ULTRA_STABLE_LONG_STRIPS] ?: true,
             powerOn = p[Keys.POWER_ON] ?: true,
             brightness = (p[Keys.BRIGHTNESS] ?: 85).coerceIn(10, 100),
             effectSpeed = (p[Keys.SPEED] ?: 55).coerceIn(5, 100),
@@ -335,6 +338,10 @@ class PrefsStore(context: Context) {
 
     suspend fun setStripBalancePercent(percent: Int) {
         dataStore.edit { it[Keys.STRIP_BALANCE_PERCENT] = percent.coerceIn(0, 100) }
+    }
+
+    suspend fun setUltraStableLongStrips(enabled: Boolean) {
+        dataStore.edit { it[Keys.ULTRA_STABLE_LONG_STRIPS] = enabled }
     }
 
     suspend fun setPowerOn(on: Boolean) {

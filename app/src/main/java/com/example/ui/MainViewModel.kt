@@ -76,6 +76,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         engine.setDeviceColorOrder(address, order)
     fun setPureLedCalibration(enabled: Boolean) = engine.setPureLedCalibration(enabled)
     fun setStripBalancePercent(percent: Int) = engine.setStripBalancePercent(percent)
+    fun setUltraStableLongStrips(enabled: Boolean) = engine.setUltraStableLongStrips(enabled)
     fun setAutoConnectBle(enabled: Boolean) = engine.setAutoConnectBle(enabled)
     fun setAutoOpenOnCarStart(enabled: Boolean) = engine.setAutoOpenOnCarStart(enabled)
     fun setAutoMinimizeAfterCarConnect(enabled: Boolean) = engine.setAutoMinimizeAfterCarConnect(enabled)

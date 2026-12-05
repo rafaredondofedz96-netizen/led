@@ -36,18 +36,25 @@ class SymphonyApp : Application() {
             spotifyRepository = spotifyRepository,
         )
         registerCarWakeReceiver()
+        syncEngine.checkColdBootAutoStart()
     }
 
     private fun registerCarWakeReceiver() {
         val receiver = BootAndCarStartReceiver()
         val filter = IntentFilter().apply {
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+            addAction(android.bluetooth.BluetoothDevice.ACTION_ACL_CONNECTED)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_USER_PRESENT)
             addAction(Intent.ACTION_POWER_CONNECTED)
             addAction("com.ts.main.action.ACC_ON")
             addAction("com.ts.main.action.ACC_OFF")
+            addAction("com.ts.can.ACC_ON")
+            addAction("com.ts.can.ACC_OFF")
+            addAction("com.ts.car.ACC_ON")
+            addAction("com.ts.car.ACC_OFF")
+            addAction("com.ts.MainUI.ACC_ON")
             addAction("android.intent.action.ACC_ON")
             addAction("android.intent.action.ACC_OFF")
             addAction("com.fyt.boot.ACCON")

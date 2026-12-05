@@ -165,6 +165,7 @@ class ExampleUnitTest {
         assertTrue(defaults.autoEnableBluetooth)
         assertFalse(defaults.manualEffectActive)
         assertEquals(65, defaults.stripBalancePercent)
+        assertTrue(defaults.ultraStableLongStrips)
         assertEquals(12, defaults.pulseMinBrightness)
         assertEquals(CoverSyncStyle.LATIDO, defaults.coverSyncStyle)
         assertEquals(3, CoverSyncStyle.entries.size)
@@ -194,6 +195,57 @@ class ExampleUnitTest {
         assertEquals(255, midR)
         assertTrue("Midpoint green ($midG) should glide cleanly between 0 and 68", midG in 20..50)
         assertTrue("Midpoint blue ($midB) should remain near zero for vivid neon", midB <= 8)
+    }
+
+    @Test
+    fun `lerpRgbVibrant stays strictly between two colors without inventing rainbow hues`() {
+        val red = 0xFFFF0000.toInt()
+        val blue = 0xFF0000FF.toInt()
+        val mid = AlbumPaletteExtractor.lerpRgbVibrant(red, blue, 0.5f)
+        assertEquals("Green must stay 0 between pure Red and pure Blue", 0, (mid shr 8) and 0xFF)
+        assertTrue("Red midpoint should stay vivid", ((mid shr 16) and 0xFF) > 190)
+        assertTrue("Blue midpoint should stay vivid", (mid and 0xFF) > 190)
+
+        // Red -> Orange glides monotonically
+        val neonRed = 0xFFFF000C.toInt()
+        val neonOrange = 0xFFFF6200.toInt()
+        val midRO = AlbumPaletteExtractor.lerpRgbVibrant(neonRed, neonOrange, 0.5f)
+        assertEquals(255, (midRO shr 16) and 0xFF)
+        assertTrue(((midRO shr 8) and 0xFF) in 40..58)
+    }
+
+    @Test
+    fun `album palette extractor captures both center subject and background perimeter`() {
+        val w = 40
+        val h = 40
+        val pixels = IntArray(w * h) { 0xFF00CC44.toInt() } // Green background perimeter
+        for (y in 12..27) {
+            for (x in 12..27) {
+                pixels[y * w + x] = 0xFFFF0088.toInt() // Magenta center subject (~16% area)
+            }
+        }
+        val pal = AlbumPaletteExtractor.extractFromPixels(pixels, w, h)
+        val hasGreen = listOf(pal.primaryArgb, pal.secondaryArgb).any { ((it shr 8) and 0xFF) > 200 && ((it shr 16) and 0xFF) == 0 }
+        val hasMagenta = listOf(pal.primaryArgb, pal.secondaryArgb).any { ((it shr 16) and 0xFF) > 200 && (it and 0xFF) > 80 }
+        assertTrue("Palette should include background green: $pal", hasGreen)
+        assertTrue("Palette should include center magenta: $pal", hasMagenta)
+    }
+
+    @Test
+    fun `red orange transition keeps identical green channel on 7B strips and 7E footwells`() {
+        val orangeMid = 0xFFFF4800.toInt()
+        val pkts = LedProtocol.buildColorPackets(
+            profile = ProtocolProfile.LEDCAR_01,
+            stripArgb = orangeMid,
+            footwellArgb = orangeMid,
+            brightnessPercent = 100,
+            colorOrder = ColorOrder.RGB,
+            pureLedCalibration = true,
+            stripBalancePercent = 65,
+        )
+        assertEquals(pkts[0][3], pkts[1][4]) // R identical
+        assertEquals(pkts[0][4], pkts[1][5]) // G identical (no sudden jump on 7B)
+        assertEquals(pkts[0][5], pkts[1][6]) // B identical
     }
 
     @Test

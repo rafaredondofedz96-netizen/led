@@ -481,9 +481,11 @@ internal fun ColorCalibrationCard(
     colorOrder: ColorOrder,
     pureCalibration: Boolean,
     stripBalancePercent: Int,
+    ultraStableLongStrips: Boolean,
     onSelectColorOrder: (ColorOrder) -> Unit,
     onTogglePureCalibration: (Boolean) -> Unit,
     onStripBalanceChange: (Int) -> Unit,
+    onToggleUltraStableLongStrips: (Boolean) -> Unit,
 ) {
     Surface(
         shape = MaterialTheme.shapes.large,
@@ -517,6 +519,26 @@ internal fun ColorCalibrationCard(
                     checked = pureCalibration,
                     onCheckedChange = onTogglePureCalibration,
                     modifier = Modifier.testTag("pure_led_cal_switch"),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Estabilidad Tiras Largas (Anti-Flash)", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = "Espacia tramas BLE para evitar trozos de otro color al final de tiras largas y flashes en azul/verde",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                    )
+                }
+                Switch(
+                    checked = ultraStableLongStrips,
+                    onCheckedChange = onToggleUltraStableLongStrips,
+                    modifier = Modifier.testTag("ultra_stable_long_strips_switch"),
                 )
             }
 

@@ -138,6 +138,13 @@ class SymphonyBleManager(private val context: Context) {
     private var dispatchJob: Job? = null
     private var scanJob: Job? = null
 
+    @Volatile
+    private var ultraStableLongStrips: Boolean = true
+
+    fun setUltraStableLongStrips(enabled: Boolean) {
+        ultraStableLongStrips = enabled
+    }
+
     init {
         startDispatchLoop()
     }
@@ -618,6 +625,12 @@ class SymphonyBleManager(private val context: Context) {
         dispatchJob?.cancel()
         dispatchJob = scope.launch {
             while (isActive) {
+                val stable = ultraStableLongStrips
+                val ctrlGapMs = if (stable) 120L else 95L
+                val interNodeGapMs = if (stable) 60L else 45L
+                val phaseGapMs = if (stable) 110L else 80L
+                val postBatchCooldownMs = if (stable) 95L else 55L
+
                 val ctrl = controlChannel.tryReceive().getOrNull()
                 if (ctrl != null) {
                     liveBatchChannel.tryReceive()
@@ -625,7 +638,7 @@ class SymphonyBleManager(private val context: Context) {
                     val node = nodes[addr]
                     if (node != null && node.status == BleConnectionStatus.CONNECTED) {
                         writeBytesSerialized(node, bytes, note = "CTRL")
-                        delay(90L)
+                        delay(ctrlGapMs)
                     }
                     continue
                 }
@@ -638,31 +651,31 @@ class SymphonyBleManager(private val context: Context) {
                         val pkt0 = pkts[0] ?: continue
                         val node = nodes[addr] ?: continue
                         if (node.status != BleConnectionStatus.CONNECTED) continue
-                        if (sentPrimaryCount > 0) delay(42L)
+                        if (sentPrimaryCount > 0) delay(interNodeGapMs)
                         writeBytesSerialized(node, pkt0, note = "LIVE-P1")
                         sentPrimaryCount++
                     }
 
                     val hasFootwellFrames = batch.any { it.second.size > 1 && it.second[1] != null }
                     if (hasFootwellFrames) {
-                        if (sentPrimaryCount > 0) delay(75L)
+                        if (sentPrimaryCount > 0) delay(phaseGapMs)
                         var sentFootwellCount = 0
                         for ((addr, pkts) in batch) {
                             if (!isActive || pkts.size <= 1) continue
                             val pkt1 = pkts[1] ?: continue
                             val node = nodes[addr] ?: continue
                             if (node.status != BleConnectionStatus.CONNECTED) continue
-                            if (sentFootwellCount > 0) delay(42L)
+                            if (sentFootwellCount > 0) delay(interNodeGapMs)
                             writeBytesSerialized(node, pkt1, note = "LIVE-P2")
                             sentFootwellCount++
                         }
                     }
 
-                    delay(45L)
+                    delay(postBatchCooldownMs)
                     continue
                 }
 
-                delay(12L)
+                delay(15L)
             }
         }
     }

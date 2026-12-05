@@ -53,7 +53,7 @@ object AlbumPaletteExtractor {
      */
     private val neonPalette = listOf(
         NeonAnchor(0f, 0xFFFF000C.toInt()),     // Rojo Neón
-        NeonAnchor(20f, 0xFFFF4400.toInt()),    // Naranja Neón
+        NeonAnchor(22f, 0xFFFF6200.toInt()),    // Naranja Neón (canal verde nítido para transición suave desde rojo)
         NeonAnchor(42f, 0xFFFFA500.toInt()),    // Ámbar Neón
         NeonAnchor(58f, 0xFFFFE100.toInt()),    // Amarillo Neón
         NeonAnchor(120f, 0xFF00FF1C.toInt()),   // Verde Neón
@@ -99,6 +99,8 @@ object AlbumPaletteExtractor {
         if (width <= 0 || height <= 0 || pixels.isEmpty()) return CoverPalette.Default
 
         val cells = HashMap<Int, ColorCluster>(512)
+        val centerCells = HashMap<Int, ColorCluster>(256)
+        val bgCells = HashMap<Int, ColorCluster>(256)
         val neutralCells = HashMap<Int, ColorCluster>(128)
 
         val hsv = FloatArray(3)
@@ -107,11 +109,23 @@ object AlbumPaletteExtractor {
         val maxDist = (width + height) * 0.45f
         val totalPixels = (width * height).coerceAtLeast(1)
 
+        val centerMinX = (width * 0.24f).toInt()
+        val centerMaxX = (width * 0.76f).toInt()
+        val centerMinY = (height * 0.24f).toInt()
+        val centerMaxY = (height * 0.76f).toInt()
+
+        val bgMarginX = (width * 0.22f).toInt().coerceAtLeast(1)
+        val bgMarginY = (height * 0.22f).toInt().coerceAtLeast(1)
+
         var chromaticCount = 0
+        var centerChromaticCount = 0
+        var bgChromaticCount = 0
         var nonBlackCount = 0
 
         for (y in 0 until height) {
             val rowOffset = y * width
+            val inCenterY = y in centerMinY..centerMaxY
+            val inBgY = y < bgMarginY || y >= (height - bgMarginY)
             for (x in 0 until width) {
                 val idx = rowOffset + x
                 if (idx >= pixels.size) break
@@ -138,15 +152,28 @@ object AlbumPaletteExtractor {
                 }
 
                 chromaticCount++
-                val weight = centerWeight * (0.88f + sat * 0.45f) * (0.65f + valBright * 0.35f)
-                addPixelToClusterMap(cells, key, r, g, b, weight)
+                val baseWeight = (0.86f + sat * 0.48f) * (0.62f + valBright * 0.38f)
+                addPixelToClusterMap(cells, key, r, g, b, centerWeight * baseWeight)
+
+                val inCenter = inCenterY && x in centerMinX..centerMaxX
+                if (inCenter) {
+                    centerChromaticCount++
+                    addPixelToClusterMap(centerCells, key, r, g, b, baseWeight * 1.15f)
+                }
+
+                val inBg = inBgY || x < bgMarginX || x >= (width - bgMarginX)
+                if (inBg) {
+                    bgChromaticCount++
+                    addPixelToClusterMap(bgCells, key, r, g, b, baseWeight)
+                }
             }
         }
 
         if (nonBlackCount == 0) return CoverPalette.Default
 
         val chromaticCoverage = chromaticCount.toFloat() / nonBlackCount.toFloat()
-        val activePool = if (cells.isEmpty() || (chromaticCoverage < 0.055f && neutralCells.isNotEmpty())) {
+        val isMonochrome = cells.isEmpty() || (chromaticCoverage < 0.055f && neutralCells.isNotEmpty())
+        val activePool = if (isMonochrome) {
             if (neutralCells.isEmpty()) cells else neutralCells
         } else {
             cells
@@ -154,22 +181,30 @@ object AlbumPaletteExtractor {
 
         if (activePool.isEmpty()) return CoverPalette.Default
 
-        val merged = mergeSimilarClusters(activePool)
-        val minPixels = (totalPixels / 160).coerceAtLeast(2)
-        val filtered = merged.filter { it.count >= minPixels }.ifEmpty { merged }
-
-        val scored = filtered.map { cluster ->
-            val cr = cluster.meanR.roundToInt().coerceIn(0, 255)
-            val cg = cluster.meanG.roundToInt().coerceIn(0, 255)
-            val cb = cluster.meanB.roundToInt().coerceIn(0, 255)
-            rgbToHsv(cr, cg, cb, hsv)
-            val visualScore = cluster.weight * (0.90f + hsv[1] * 0.35f)
-            Triple(cluster, hsv[0], visualScore)
-        }.sortedByDescending { it.third }
-
+        val scored = scorePool(activePool, totalPixels, hsv)
         val top = scored.first()
         val primary = normalizeClusterToNeon(top.first)
         val topScore = top.third
+
+        val minZonePixels = (totalPixels / 180).coerceAtLeast(3)
+        val centerNeon: Int? = if (!isMonochrome && centerChromaticCount >= minZonePixels && centerCells.isNotEmpty()) {
+            val topCenter = scorePool(centerCells, centerChromaticCount, hsv).firstOrNull()
+            topCenter?.let { normalizeClusterToNeon(it.first) }
+        } else null
+
+        val bgNeon: Int? = if (!isMonochrome && bgChromaticCount >= minZonePixels && bgCells.isNotEmpty()) {
+            val topBg = scorePool(bgCells, bgChromaticCount, hsv).firstOrNull()
+            topBg?.let { normalizeClusterToNeon(it.first) }
+        } else null
+
+        // Prefer contrasting opposite zone (Center vs Background) for Secondary so covers yield both
+        val zoneSecondaryCandidate = when {
+            primary == bgNeon && centerNeon != null && centerNeon != primary -> centerNeon
+            primary == centerNeon && bgNeon != null && bgNeon != primary -> bgNeon
+            centerNeon != null && centerNeon != primary -> centerNeon
+            bgNeon != null && bgNeon != primary -> bgNeon
+            else -> null
+        }
 
         val secondEntry = scored.firstOrNull { entry ->
             entry !== top &&
@@ -177,22 +212,27 @@ object AlbumPaletteExtractor {
                 isDistinctColor(top.first, top.second, entry.first, entry.second) &&
                 normalizeClusterToNeon(entry.first) != primary
         }
-        val secondary = if (secondEntry != null) {
-            normalizeClusterToNeon(secondEntry.first)
-        } else {
-            val support = scored.firstOrNull { entry ->
-                entry !== top &&
-                    normalizeClusterToNeon(entry.first) != primary &&
-                    rgbDistance(
-                        top.first.meanR, top.first.meanG, top.first.meanB,
-                        entry.first.meanR, entry.first.meanG, entry.first.meanB,
-                    ) >= 48f
+        val secondary = when {
+            zoneSecondaryCandidate != null -> zoneSecondaryCandidate
+            secondEntry != null -> normalizeClusterToNeon(secondEntry.first)
+            else -> {
+                val support = scored.firstOrNull { entry ->
+                    entry !== top &&
+                        normalizeClusterToNeon(entry.first) != primary &&
+                        rgbDistance(
+                            top.first.meanR, top.first.meanG, top.first.meanB,
+                            entry.first.meanR, entry.first.meanG, entry.first.meanB,
+                        ) >= 48f
+                }
+                if (support != null) normalizeClusterToNeon(support.first) else shiftNeonHue(primary, 45f)
             }
-            if (support != null) normalizeClusterToNeon(support.first) else shiftNeonHue(primary, 45f)
         }
 
+        val zoneAccentCandidate = listOfNotNull(centerNeon, bgNeon)
+            .firstOrNull { it != primary && it != secondary }
+
         val thirdEntry = scored.firstOrNull { entry ->
-            if (entry === top || entry === secondEntry || entry.third < topScore * 0.09f) {
+            if (entry === top || entry === secondEntry || entry.third < topScore * 0.08f) {
                 return@firstOrNull false
             }
             val candidate = normalizeClusterToNeon(entry.first)
@@ -201,11 +241,13 @@ object AlbumPaletteExtractor {
                 isDistinctColor(top.first, top.second, entry.first, entry.second) &&
                 (secondEntry == null || isDistinctColor(secondEntry.first, secondEntry.second, entry.first, entry.second))
         }
-        val accent = if (thirdEntry != null) {
-            normalizeClusterToNeon(thirdEntry.first)
-        } else {
-            val cand = shiftNeonHue(secondary, 55f)
-            if (cand != primary && cand != secondary) cand else shiftNeonHue(primary, -65f)
+        val accent = when {
+            zoneAccentCandidate != null -> zoneAccentCandidate
+            thirdEntry != null -> normalizeClusterToNeon(thirdEntry.first)
+            else -> {
+                val cand = shiftNeonHue(secondary, 55f)
+                if (cand != primary && cand != secondary) cand else shiftNeonHue(primary, -65f)
+            }
         }
 
         return CoverPalette(
@@ -213,6 +255,24 @@ object AlbumPaletteExtractor {
             secondaryArgb = secondary,
             accentArgb = accent,
         )
+    }
+
+    private fun scorePool(
+        pool: Map<Int, ColorCluster>,
+        referencePixels: Int,
+        hsvScratch: FloatArray,
+    ): List<Triple<ColorCluster, Float, Float>> {
+        val merged = mergeSimilarClusters(pool)
+        val minPixels = (referencePixels / 160).coerceAtLeast(2)
+        val filtered = merged.filter { it.count >= minPixels }.ifEmpty { merged }
+        return filtered.map { cluster ->
+            val cr = cluster.meanR.roundToInt().coerceIn(0, 255)
+            val cg = cluster.meanG.roundToInt().coerceIn(0, 255)
+            val cb = cluster.meanB.roundToInt().coerceIn(0, 255)
+            rgbToHsv(cr, cg, cb, hsvScratch)
+            val visualScore = cluster.weight * (0.90f + hsvScratch[1] * 0.35f)
+            Triple(cluster, hsvScratch[0], visualScore)
+        }.sortedByDescending { it.third }
     }
 
     private fun addPixelToClusterMap(
@@ -335,6 +395,47 @@ object AlbumPaletteExtractor {
         val r = (sr + ((er - sr) * t)).roundToInt().coerceIn(0, 255)
         val g = (sg + ((eg - sg) * t)).roundToInt().coerceIn(0, 255)
         val b = (sb + ((eb - sb) * t)).roundToInt().coerceIn(0, 255)
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+    }
+
+    /**
+     * Direct RGB crossfade with gentle peak luminance boost so Flujo Suave strictly blends
+     * between ONLY the selected 2 or 3 colors (never detouring through extra rainbow hues)
+     * while keeping midpoints vivid neon and Red <-> Orange silky monotonic.
+     */
+    fun lerpRgbVibrant(startArgb: Int, endArgb: Int, fraction: Float): Int {
+        val t = fraction.coerceIn(0f, 1f)
+        if (t <= 0f) return startArgb
+        if (t >= 1f) return endArgb
+        if (startArgb == endArgb) return startArgb
+
+        val sr = (startArgb shr 16) and 0xFF
+        val sg = (startArgb shr 8) and 0xFF
+        val sb = startArgb and 0xFF
+        val er = (endArgb shr 16) and 0xFF
+        val eg = (endArgb shr 8) and 0xFF
+        val eb = endArgb and 0xFF
+
+        var rf = sr + (er - sr) * t
+        var gf = sg + (eg - sg) * t
+        var bf = sb + (eb - sb) * t
+
+        val startMax = maxOf(sr, sg, sb).toFloat()
+        val endMax = maxOf(er, eg, eb).toFloat()
+        val targetPeak = startMax + (endMax - startMax) * t
+        val midMax = maxOf(rf, gf, bf)
+        if (midMax > 1f && targetPeak > midMax) {
+            // Preserve 72% of peak brightness without inventing channels that were 0 in both colors
+            val fullGain = targetPeak / midMax
+            val gain = 1f + (fullGain - 1f) * 0.72f
+            rf *= gain
+            gf *= gain
+            bf *= gain
+        }
+
+        val r = rf.roundToInt().coerceIn(0, 255)
+        val g = gf.roundToInt().coerceIn(0, 255)
+        val b = bf.roundToInt().coerceIn(0, 255)
         return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
     }
 

@@ -30,6 +30,9 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
             "autochips.intent.action.QB_POWERON",
             Intent.ACTION_MY_PACKAGE_REPLACED,
             "com.ts.main.action.ACC_ON",
+            "com.ts.can.ACC_ON",
+            "com.ts.car.ACC_ON",
+            "com.ts.MainUI.ACC_ON",
             "android.intent.action.ACC_ON",
             "com.fyt.boot.ACCON",
             "com.qf.action.ACC_ON",
@@ -46,6 +49,8 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
             }
 
             "com.ts.main.action.ACC_OFF",
+            "com.ts.can.ACC_OFF",
+            "com.ts.car.ACC_OFF",
             "android.intent.action.ACC_OFF",
             "com.fyt.boot.ACCOFF",
             "com.qf.action.ACC_OFF",
@@ -56,9 +61,19 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
             Intent.ACTION_POWER_CONNECTED -> {
                 startSyncServiceSynchronously(context)
                 val pending = goAsync()
-                engine.onCarStartedEvent(
-                    triggerOpenUi = false,
+                engine.onScreenOrUserWake(
                     reason = action,
+                    requireExplicitSleep = false,
+                    onComplete = { pending.finish() },
+                )
+            }
+
+            android.bluetooth.BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                startSyncServiceSynchronously(context)
+                val pending = goAsync()
+                engine.onScreenOrUserWake(
+                    reason = action,
+                    requireExplicitSleep = true,
                     onComplete = { pending.finish() },
                 )
             }
@@ -77,6 +92,7 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
                 val pending = goAsync()
                 engine.onScreenOrUserWake(
                     reason = action,
+                    requireExplicitSleep = false,
                     onComplete = { pending.finish() },
                 )
             }
