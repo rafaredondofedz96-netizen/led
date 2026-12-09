@@ -96,6 +96,8 @@ fun LiveCockpitScreen(
     onSelectSyncStyle: (CoverSyncStyle) -> Unit,
     onSelectColorSlot: (Int) -> Unit,
     onSelectPulseWaveform: (PulseWaveform) -> Unit,
+    onToggleSyncBeatToMusic: (Boolean) -> Unit,
+    onToggleBeatHalfTime: (Boolean) -> Unit,
     onSelectFlowThreeColors: (Boolean) -> Unit,
     onFlowPulseDepthChange: (Int) -> Unit,
     onColorSmoothingChange: (Int) -> Unit,
@@ -148,6 +150,8 @@ fun LiveCockpitScreen(
                 onToggleSync = onToggleSync,
                 onSelectSyncStyle = onSelectSyncStyle,
                 onSelectPulseWaveform = onSelectPulseWaveform,
+                onToggleSyncBeatToMusic = onToggleSyncBeatToMusic,
+                onToggleBeatHalfTime = onToggleBeatHalfTime,
                 onSelectFlowThreeColors = onSelectFlowThreeColors,
                 onFlowPulseDepthChange = onFlowPulseDepthChange,
                 onColorSmoothingChange = onColorSmoothingChange,
@@ -184,6 +188,8 @@ fun LiveCockpitScreen(
                 onToggleSync = onToggleSync,
                 onSelectSyncStyle = onSelectSyncStyle,
                 onSelectPulseWaveform = onSelectPulseWaveform,
+                onToggleSyncBeatToMusic = onToggleSyncBeatToMusic,
+                onToggleBeatHalfTime = onToggleBeatHalfTime,
                 onSelectFlowThreeColors = onSelectFlowThreeColors,
                 onFlowPulseDepthChange = onFlowPulseDepthChange,
                 onColorSmoothingChange = onColorSmoothingChange,
@@ -356,6 +362,24 @@ private fun HeroSpotifyStage(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    val detectedBpm = state.playback.detectedBpm
+                    if (track != null && detectedBpm != null) {
+                        val bpmText = "${kotlin.math.round(detectedBpm).toInt()} BPM • ${state.playback.beatSourceLabel ?: "Ritmo canción"}"
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = liveColor.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, liveColor.copy(alpha = 0.45f)),
+                        ) {
+                            Text(
+                                text = bpmText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
                     if (track != null && track.durationMs > 0) {
                         val frac = (track.progressMs.toFloat() / track.durationMs.toFloat()).coerceIn(0f, 1f)
                         LinearProgressIndicator(
@@ -517,6 +541,8 @@ private fun ControlConsoleColumn(
     onToggleSync: (Boolean) -> Unit,
     onSelectSyncStyle: (CoverSyncStyle) -> Unit,
     onSelectPulseWaveform: (PulseWaveform) -> Unit,
+    onToggleSyncBeatToMusic: (Boolean) -> Unit,
+    onToggleBeatHalfTime: (Boolean) -> Unit,
     onSelectFlowThreeColors: (Boolean) -> Unit,
     onFlowPulseDepthChange: (Int) -> Unit,
     onColorSmoothingChange: (Int) -> Unit,
@@ -672,6 +698,74 @@ private fun ControlConsoleColumn(
                 )
 
                 if (state.prefs.coverSyncStyle == CoverSyncStyle.LATIDO) {
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = CockpitSurfaceElevated,
+                        border = BorderStroke(
+                            1.dp,
+                            if (state.prefs.syncBeatToMusic) liveColor.copy(alpha = 0.55f) else CockpitBorder,
+                        ),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text(
+                                        text = "Sincronizar con la música (BPM)",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    val subText = when {
+                                        !state.prefs.syncBeatToMusic ->
+                                            "Ritmo libre usando la velocidad inferior (sin micrófono)"
+                                        state.playback.track?.isPlaying == true && state.playback.detectedBpm != null ->
+                                            "Latido exacto a ${kotlin.math.round(state.playback.detectedBpm).toInt()} BPM (${state.playback.beatSourceLabel ?: "Canción"})"
+                                        state.playback.track != null ->
+                                            "Leyendo ritmo de la canción sin usar micrófono…"
+                                        else ->
+                                            "Cuando suene Spotify latirá al compás sin usar micrófono"
+                                    }
+                                    Text(
+                                        text = subText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextSecondary,
+                                    )
+                                }
+                                Switch(
+                                    checked = state.prefs.syncBeatToMusic,
+                                    onCheckedChange = onToggleSyncBeatToMusic,
+                                    colors = SwitchDefaults.colors(checkedThumbColor = liveColor),
+                                    modifier = Modifier.testTag("sync_beat_music_switch"),
+                                )
+                            }
+
+                            if (state.prefs.syncBeatToMusic) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilterChip(
+                                        selected = !state.prefs.beatHalfTime,
+                                        onClick = { onToggleBeatHalfTime(false) },
+                                        label = { Text("1x Cada Pulso", style = MaterialTheme.typography.labelSmall) },
+                                        modifier = Modifier.testTag("beat_cadence_1x"),
+                                    )
+                                    FilterChip(
+                                        selected = state.prefs.beatHalfTime,
+                                        onClick = { onToggleBeatHalfTime(true) },
+                                        label = { Text("½x Suave (2 Pulsos)", style = MaterialTheme.typography.labelSmall) },
+                                        modifier = Modifier.testTag("beat_cadence_half"),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     Text("Curva del Latido:", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -688,7 +782,7 @@ private fun ControlConsoleColumn(
                     }
 
                     EffectSliderRow(
-                        label = "Velocidad del Latido",
+                        label = if (state.prefs.syncBeatToMusic) "Velocidad del Latido (sin canción)" else "Velocidad del Latido",
                         valueLabel = when {
                             state.prefs.transitionSpeed <= 30 -> "Lento (${state.prefs.transitionSpeed}%)"
                             state.prefs.transitionSpeed <= 70 -> "Medio (${state.prefs.transitionSpeed}%)"
@@ -705,7 +799,7 @@ private fun ControlConsoleColumn(
                         label = "Intensidad Mínima (Bajada)",
                         valueLabel = "${state.prefs.pulseMinBrightness}%",
                         value = state.prefs.pulseMinBrightness.toFloat(),
-                        range = 5f..75f,
+                        range = 0f..75f,
                         accent = liveColor,
                         onValueChange = { onPulseMinChange(it.toInt()) },
                         testTag = "live_pulse_min_slider",

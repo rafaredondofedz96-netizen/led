@@ -96,7 +96,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        carAutoStartSession = intent?.getBooleanExtra("car_auto_start", false) == true
+        carAutoStartSession = !isOAuthCallbackIntent(intent) &&
+            viewModel.shouldTreatColdBootLaunchAsAutoStart(
+                intent?.getBooleanExtra("car_auto_start", false) == true
+            )
         processOAuthIntent(intent)
 
         setContent {
@@ -112,8 +115,11 @@ class MainActivity : ComponentActivity() {
                     state = state,
                     viewModel = viewModel,
                     isCarAutoStartSession = carAutoStartSession,
-                    onConsumeCarAutoStart = { carAutoStartSession = false },
-                    onMoveToBackground = { moveTaskToBack(true) },
+                    onConsumeCarAutoStart = {
+                        carAutoStartSession = false
+                        viewModel.consumeBootAutoMinimize()
+                    },
+                    onMoveToBackground = { minimizeToCarBackground() },
                 )
             }
         }
@@ -144,8 +150,30 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        carAutoStartSession = intent.getBooleanExtra("car_auto_start", false)
+        carAutoStartSession = !isOAuthCallbackIntent(intent) &&
+            viewModel.shouldTreatColdBootLaunchAsAutoStart(
+                intent.getBooleanExtra("car_auto_start", false)
+            )
         processOAuthIntent(intent)
+    }
+
+    private fun minimizeToCarBackground() {
+        viewModel.consumeBootAutoMinimize()
+        val moved = runCatching { moveTaskToBack(true) }.getOrDefault(false)
+        window.decorView.postDelayed({
+            if (!isDestroyed && !isFinishing && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_HOME)
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                runCatching { startActivity(homeIntent) }
+            }
+        }, if (moved) 350L else 50L)
+    }
+
+    private fun isOAuthCallbackIntent(intent: Intent?): Boolean {
+        val data = intent?.data ?: return false
+        return data.scheme == "symphonysync" && data.host == "callback"
     }
 
     private fun processOAuthIntent(intent: Intent?) {
@@ -506,6 +534,8 @@ private fun ActiveTabContent(
             onSelectSyncStyle = viewModel::setCoverSyncStyle,
             onSelectColorSlot = viewModel::selectTrackColorSlot,
             onSelectPulseWaveform = viewModel::setPulseWaveform,
+            onToggleSyncBeatToMusic = viewModel::setSyncBeatToMusic,
+            onToggleBeatHalfTime = viewModel::setBeatHalfTime,
             onSelectFlowThreeColors = viewModel::setFlowThreeColors,
             onFlowPulseDepthChange = viewModel::setFlowPulseDepth,
             onColorSmoothingChange = viewModel::setColorSmoothingSpeed,

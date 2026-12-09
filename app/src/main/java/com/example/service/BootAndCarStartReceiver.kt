@@ -104,15 +104,13 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
     }
 
     private fun startSyncServiceSynchronously(context: Context) {
-        val serviceIntent = Intent(context.applicationContext, SymphonySyncService::class.java)
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.applicationContext.startForegroundService(serviceIntent)
-            } else {
-                context.applicationContext.startService(serviceIntent)
-            }
-        }.onFailure { err ->
-            DiagnosticLogger.log("BOOT", "Error iniciando servicio foreground: ${err.message}", isError = true)
+        val app = context.applicationContext as? SymphonyApp
+        val prefs = app?.syncEngine?.prefs?.value
+        val shouldStartNow = prefs == null ||
+            prefs.savedBleDevices.isNotEmpty() ||
+            prefs.isSpotifyLoggedIn
+        if (shouldStartNow) {
+            SymphonySyncService.requestStart(context)
         }
     }
 }

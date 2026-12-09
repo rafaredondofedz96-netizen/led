@@ -1,6 +1,7 @@
 package com.example.spotify
 
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Base64
 import com.example.data.PrefsStore
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +26,7 @@ data class SpotifyTrack(
     val isPlaying: Boolean,
     val progressMs: Long,
     val durationMs: Long,
+    val fetchedAtElapsedMs: Long = SystemClock.elapsedRealtime(),
 )
 
 sealed interface TrackPollResult {
@@ -55,6 +57,7 @@ class SpotifyRepository(private val prefsStore: PrefsStore) {
         .build()
 
     private val refreshMutex = Mutex()
+    private val beatAnalyzer = TrackBeatAnalyzer(client)
     private var pendingOAuthState: String? = null
 
     fun createAuthorizationUrl(clientId: String): String {
@@ -312,6 +315,13 @@ class SpotifyRepository(private val prefsStore: PrefsStore) {
                 AlbumPaletteExtractor.extractFromBytes(bytes)
             }
         }.getOrDefault(CoverPalette.Default)
+    }
+
+    suspend fun fetchTrackBeatData(track: SpotifyTrack): TrackBeatData? = withContext(Dispatchers.IO) {
+        val cached = beatAnalyzer.getCached(track.id.ifBlank { "${track.title}|${track.artist}" })
+        if (cached != null) return@withContext cached
+        val token = getValidAccessToken(forceRefresh = false)
+        beatAnalyzer.resolveBeatData(track, token)
     }
 
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")

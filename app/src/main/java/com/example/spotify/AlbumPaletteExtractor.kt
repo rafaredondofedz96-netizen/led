@@ -56,7 +56,7 @@ object AlbumPaletteExtractor {
         NeonAnchor(22f, 0xFFFF6200.toInt()),    // Naranja Neón (canal verde nítido para transición suave desde rojo)
         NeonAnchor(42f, 0xFFFFA500.toInt()),    // Ámbar Neón
         NeonAnchor(58f, 0xFFFFE100.toInt()),    // Amarillo Neón
-        NeonAnchor(120f, 0xFF00FF1C.toInt()),   // Verde Neón
+        NeonAnchor(120f, 0xFF00FF00.toInt()),   // Verde Neón puro (cero fuga azul/roja)
         NeonAnchor(165f, 0xFF00FFA0.toInt()),   // Turquesa Neón
         NeonAnchor(190f, 0xFF00E1FF.toInt()),   // Cian Neón
         NeonAnchor(232f, 0xFF0030FF.toInt()),   // Azul Eléctrico

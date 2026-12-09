@@ -86,6 +86,8 @@ data class SavedAppPrefs(
     val pulseWaveform: PulseWaveform = PulseWaveform.SMOOTH_WAVE,
     val flowThreeColors: Boolean = true,
     val flowPulseDepth: Int = 15,
+    val syncBeatToMusic: Boolean = true,
+    val beatHalfTime: Boolean = false,
     val trackColorSlots: Map<String, Int> = emptyMap(),
     val syncEnabled: Boolean = true,
     val coverSyncStyle: CoverSyncStyle = CoverSyncStyle.LATIDO,
@@ -137,6 +139,8 @@ class PrefsStore(context: Context) {
         val PULSE_WAVEFORM = stringPreferencesKey("pulse_waveform")
         val FLOW_THREE_COLORS = booleanPreferencesKey("flow_three_colors")
         val FLOW_PULSE_DEPTH = intPreferencesKey("flow_pulse_depth")
+        val SYNC_BEAT_TO_MUSIC = booleanPreferencesKey("sync_beat_to_music")
+        val BEAT_HALF_TIME = booleanPreferencesKey("beat_half_time")
         val TRACK_COLOR_SLOTS_SET = stringSetPreferencesKey("track_color_slots_set")
         val SYNC_ENABLED = booleanPreferencesKey("sync_enabled")
         val COVER_SYNC_STYLE = stringPreferencesKey("cover_sync_style")
@@ -207,10 +211,12 @@ class PrefsStore(context: Context) {
             effectSpeed = (p[Keys.SPEED] ?: 55).coerceIn(5, 100),
             transitionSpeed = (p[Keys.TRANSITION_SPEED] ?: 50).coerceIn(5, 100),
             colorSmoothingSpeed = (p[Keys.COLOR_SMOOTHING_SPEED] ?: 38).coerceIn(5, 100),
-            pulseMinBrightness = (p[Keys.PULSE_MIN_BRIGHTNESS] ?: 12).coerceIn(5, 75),
+            pulseMinBrightness = (p[Keys.PULSE_MIN_BRIGHTNESS] ?: 12).coerceIn(0, 75),
             pulseWaveform = PulseWaveform.fromId(p[Keys.PULSE_WAVEFORM]),
             flowThreeColors = p[Keys.FLOW_THREE_COLORS] ?: true,
             flowPulseDepth = (p[Keys.FLOW_PULSE_DEPTH] ?: 15).coerceIn(0, 65),
+            syncBeatToMusic = p[Keys.SYNC_BEAT_TO_MUSIC] ?: true,
+            beatHalfTime = p[Keys.BEAT_HALF_TIME] ?: false,
             trackColorSlots = trackSlots,
             syncEnabled = p[Keys.SYNC_ENABLED] ?: true,
             coverSyncStyle = CoverSyncStyle.fromId(p[Keys.COVER_SYNC_STYLE]),
@@ -365,7 +371,7 @@ class PrefsStore(context: Context) {
     }
 
     suspend fun setPulseMinBrightness(minPercent: Int) {
-        dataStore.edit { it[Keys.PULSE_MIN_BRIGHTNESS] = minPercent.coerceIn(5, 75) }
+        dataStore.edit { it[Keys.PULSE_MIN_BRIGHTNESS] = minPercent.coerceIn(0, 75) }
     }
 
     suspend fun setPulseWaveform(waveform: PulseWaveform) {
@@ -378,6 +384,14 @@ class PrefsStore(context: Context) {
 
     suspend fun setFlowPulseDepth(depthPercent: Int) {
         dataStore.edit { it[Keys.FLOW_PULSE_DEPTH] = depthPercent.coerceIn(0, 65) }
+    }
+
+    suspend fun setSyncBeatToMusic(enabled: Boolean) {
+        dataStore.edit { it[Keys.SYNC_BEAT_TO_MUSIC] = enabled }
+    }
+
+    suspend fun setBeatHalfTime(halfTime: Boolean) {
+        dataStore.edit { it[Keys.BEAT_HALF_TIME] = halfTime }
     }
 
     suspend fun setTrackColorSlot(trackKey: String, slot: Int) {

@@ -5,6 +5,8 @@ import com.example.ble.LedProtocol
 import com.example.ble.ProtocolProfile
 import com.example.data.CoverSyncStyle
 import com.example.spotify.AlbumPaletteExtractor
+import com.example.spotify.TrackBeatAnalyzer
+import com.example.spotify.TrackBeatData
 import com.example.update.GitHubUpdateChecker
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -167,6 +169,8 @@ class ExampleUnitTest {
         assertEquals(65, defaults.stripBalancePercent)
         assertTrue(defaults.ultraStableLongStrips)
         assertEquals(12, defaults.pulseMinBrightness)
+        assertTrue(defaults.syncBeatToMusic)
+        assertFalse(defaults.beatHalfTime)
         assertEquals(CoverSyncStyle.LATIDO, defaults.coverSyncStyle)
         assertEquals(3, CoverSyncStyle.entries.size)
         assertEquals(CoverSyncStyle.LATIDO, CoverSyncStyle.fromId("primary_pulse"))
@@ -396,5 +400,48 @@ class ExampleUnitTest {
         assertTrue(GitHubUpdateChecker.isNewerVersion("2.0.0", "1.9.0"))
         assertFalse(GitHubUpdateChecker.isNewerVersion("2.0.0", "2.0.0"))
         assertFalse(GitHubUpdateChecker.isNewerVersion("1.9.0", "2.0.0"))
+    }
+
+    @Test
+    fun `track beat analyzer locks phase to beat timestamps and bpm without microphone`() {
+        val beatGrid = TrackBeatData(
+            trackId = "song_1",
+            bpm = 120f,
+            beatStartsMs = longArrayOf(0L, 500L, 1000L, 1500L, 2000L),
+        )
+        assertEquals(0f, TrackBeatAnalyzer.computeBeatPhase(500L, beatGrid, halfTime = false), 0.01f)
+        assertEquals(0.5f, TrackBeatAnalyzer.computeBeatPhase(750L, beatGrid, halfTime = false), 0.01f)
+        assertEquals(0.25f, TrackBeatAnalyzer.computeBeatPhase(1250L, beatGrid, halfTime = true), 0.01f)
+
+        val bpmOnly = TrackBeatData(trackId = "song_2", bpm = 120f)
+        assertEquals(0f, TrackBeatAnalyzer.computeBeatPhase(1000L, bpmOnly, halfTime = false), 0.01f)
+        assertEquals(0.5f, TrackBeatAnalyzer.computeBeatPhase(1250L, bpmOnly, halfTime = false), 0.01f)
+    }
+
+    @Test
+    fun `pure neon green emits zero blue bleed and allows 0 percent beat trough`() {
+        val troughRgb = LedProtocol.mapRgbForStrip(
+            argb = 0xFF00FF00.toInt(),
+            brightnessPercent = 0,
+            colorOrder = ColorOrder.RGB,
+            pureLedCalibration = true,
+        )
+        assertEquals(0, troughRgb.first)
+        assertEquals(0, troughRgb.second)
+        assertEquals(0, troughRgb.third)
+
+        val pkts = LedProtocol.buildColorPackets(
+            profile = ProtocolProfile.LEDCAR_01,
+            stripArgb = 0xFF00FF00.toInt(),
+            footwellArgb = 0xFF00FF00.toInt(),
+            brightnessPercent = 100,
+            colorOrder = ColorOrder.RGB,
+            pureLedCalibration = true,
+            stripBalancePercent = 65,
+        )
+        assertEquals(0, pkts[0][3].toInt() and 0xFF)
+        assertEquals(255, pkts[0][4].toInt() and 0xFF)
+        assertEquals(0, pkts[0][5].toInt() and 0xFF)
+        assertEquals(pkts[0][4], pkts[1][5])
     }
 }

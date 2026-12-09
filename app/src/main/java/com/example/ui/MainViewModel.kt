@@ -90,6 +90,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setColorSmoothingSpeed(speed: Int) = engine.setColorSmoothingSpeed(speed)
     fun setPulseMinBrightness(minPercent: Int) = engine.setPulseMinBrightness(minPercent)
     fun setPulseWaveform(waveform: PulseWaveform) = engine.setPulseWaveform(waveform)
+    fun setSyncBeatToMusic(enabled: Boolean) = engine.setSyncBeatToMusic(enabled)
+    fun setBeatHalfTime(halfTime: Boolean) = engine.setBeatHalfTime(halfTime)
+    fun shouldTreatColdBootLaunchAsAutoStart(intentHasCarAutoStart: Boolean): Boolean =
+        engine.shouldTreatColdBootLaunchAsAutoStart(intentHasCarAutoStart)
+    fun consumeBootAutoMinimize() = engine.consumeBootAutoMinimize()
     fun setFlowThreeColors(threeColors: Boolean) = engine.setFlowThreeColors(threeColors)
     fun setFlowPulseDepth(depthPercent: Int) = engine.setFlowPulseDepth(depthPercent)
     fun selectTrackColorSlot(slot: Int) = engine.selectTrackColorSlot(slot)

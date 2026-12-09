@@ -123,6 +123,7 @@ class SymphonyBleManager(private val context: Context) {
         var activeCharUuid: String? = null,
         var lastTxHex: String? = null,
         var lastColorPackets: List<ByteArray>? = null,
+        @Volatile var lastWriteElapsedMs: Long = 0L,
         @Volatile var pendingWrite: CompletableDeferred<Boolean>? = null,
         var connectTimeoutJob: Job? = null,
     )
@@ -535,8 +536,8 @@ class SymphonyBleManager(private val context: Context) {
                 node.status = BleConnectionStatus.DISCOVERING
                 publishNodesState()
                 runCatching {
-                    // BALANCED keeps dual simultaneous TS10 BLE connections rock-solid without choking
-                    g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED)
+                    // HIGH connection priority (11.25-15ms interval) ensures both controllers and zones react simultaneously
+                    g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
                     g.discoverServices()
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
@@ -626,10 +627,10 @@ class SymphonyBleManager(private val context: Context) {
         dispatchJob = scope.launch {
             while (isActive) {
                 val stable = ultraStableLongStrips
-                val ctrlGapMs = if (stable) 120L else 95L
-                val interNodeGapMs = if (stable) 60L else 45L
-                val phaseGapMs = if (stable) 110L else 80L
-                val postBatchCooldownMs = if (stable) 95L else 55L
+                val ctrlGapMs = if (stable) 95L else 70L
+                val interControllerGapMs = if (stable) 8L else 5L
+                val sameNodePhaseMinMs = if (stable) 32L else 22L
+                val postBatchCooldownMs = if (stable) 68L else 35L
 
                 val ctrl = controlChannel.tryReceive().getOrNull()
                 if (ctrl != null) {
@@ -645,27 +646,34 @@ class SymphonyBleManager(private val context: Context) {
 
                 val batch = liveBatchChannel.tryReceive().getOrNull()
                 if (batch != null && batch.isNotEmpty()) {
+                    // Phase 1: push primary frames across all controllers in tight radio cadence
                     var sentPrimaryCount = 0
                     for ((addr, pkts) in batch) {
                         if (!isActive || pkts.isEmpty()) continue
                         val pkt0 = pkts[0] ?: continue
                         val node = nodes[addr] ?: continue
                         if (node.status != BleConnectionStatus.CONNECTED) continue
-                        if (sentPrimaryCount > 0) delay(interNodeGapMs)
+                        if (sentPrimaryCount > 0) delay(interControllerGapMs)
                         writeBytesSerialized(node, pkt0, note = "LIVE-P1")
                         sentPrimaryCount++
                     }
 
+                    // Phase 2: push footwell (0x7E) frames as soon as each MCU finishes 0x7B SPI latch (~32ms)
                     val hasFootwellFrames = batch.any { it.second.size > 1 && it.second[1] != null }
                     if (hasFootwellFrames) {
-                        if (sentPrimaryCount > 0) delay(phaseGapMs)
                         var sentFootwellCount = 0
                         for ((addr, pkts) in batch) {
                             if (!isActive || pkts.size <= 1) continue
                             val pkt1 = pkts[1] ?: continue
                             val node = nodes[addr] ?: continue
                             if (node.status != BleConnectionStatus.CONNECTED) continue
-                            if (sentFootwellCount > 0) delay(interNodeGapMs)
+                            val elapsedSinceP1 = SystemClock.elapsedRealtime() - node.lastWriteElapsedMs
+                            val needWait = (sameNodePhaseMinMs - elapsedSinceP1).coerceAtLeast(0L)
+                            if (needWait > 0L) {
+                                delay(needWait)
+                            } else if (sentFootwellCount > 0) {
+                                delay(interControllerGapMs)
+                            }
                             writeBytesSerialized(node, pkt1, note = "LIVE-P2")
                             sentFootwellCount++
                         }
@@ -675,7 +683,7 @@ class SymphonyBleManager(private val context: Context) {
                     continue
                 }
 
-                delay(15L)
+                delay(12L)
             }
         }
     }
@@ -838,9 +846,10 @@ class SymphonyBleManager(private val context: Context) {
 
             val hex = LedProtocol.toHexString(bytes)
             if (queued) {
-                val timeoutMs = if (writeType == BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) 140L else 55L
+                val timeoutMs = if (writeType == BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) 95L else 18L
                 val cbResult = withTimeoutOrNull(timeoutMs) { deferred.await() }
                 node.pendingWrite = null
+                node.lastWriteElapsedMs = SystemClock.elapsedRealtime()
 
                 node.lastTxHex = hex
                 val elapsed = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)

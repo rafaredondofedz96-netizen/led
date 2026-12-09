@@ -159,7 +159,7 @@ object LedProtocol {
             }
         }
 
-        val scale = brightnessPercent.coerceIn(5, 100) / 100f
+        val scale = brightnessPercent.coerceIn(0, 100) / 100f
         val sr = (r * scale).roundToInt().coerceIn(0, 255)
         val sg = (g * scale).roundToInt().coerceIn(0, 255)
         val sb = (b * scale).roundToInt().coerceIn(0, 255)

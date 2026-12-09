@@ -21,8 +21,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class SymphonySyncService : Service() {
@@ -31,10 +33,52 @@ class SymphonySyncService : Service() {
         const val CHANNEL_ID = "symphony_sync_channel"
         const val NOTIF_ID = 401
         const val ACTION_STOP = "com.example.action.STOP_SYNC"
+
+        @Volatile
+        private var hasPendingForegroundStart: Boolean = false
+
+        @Volatile
+        private var isForegroundRunning: Boolean = false
+
+        @Volatile
+        private var pendingStopAfterStart: Boolean = false
+
+        fun requestStart(context: Context) {
+            pendingStopAfterStart = false
+            val appCtx = context.applicationContext
+            val serviceIntent = Intent(appCtx, SymphonySyncService::class.java)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    hasPendingForegroundStart = true
+                    appCtx.startForegroundService(serviceIntent)
+                } else {
+                    appCtx.startService(serviceIntent)
+                }
+            }.onFailure {
+                hasPendingForegroundStart = false
+            }
+        }
+
+        fun requestStop(context: Context) {
+            if (hasPendingForegroundStart && !isForegroundRunning) {
+                // Defer stop until onStartCommand invokes startForeground() so AMS never throws
+                // ForegroundServiceDidNotStartInTimeException.
+                pendingStopAfterStart = true
+                return
+            }
+            pendingStopAfterStart = false
+            if (!isForegroundRunning) return
+            val appCtx = context.applicationContext
+            runCatching {
+                appCtx.stopService(Intent(appCtx, SymphonySyncService::class.java))
+            }
+            isForegroundRunning = false
+        }
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observerJob: Job? = null
+    private var wakeMonitorJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastNotifyElapsedMs: Long = 0L
 
@@ -52,24 +96,27 @@ class SymphonySyncService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = application as SymphonyApp
-        if (intent?.action == ACTION_STOP) {
-            app.syncEngine.setSyncEnabled(false)
-            stopSelf()
+        createNotificationChannel()
+
+        val initialNotif = buildNotification("SymphonySync en segundo plano", "Sincronización LED activa")
+        startForegroundSafely(app, initialNotif)
+
+        if (intent?.action == ACTION_STOP || pendingStopAfterStart) {
+            pendingStopAfterStart = false
+            if (intent?.action == ACTION_STOP) {
+                app.syncEngine.setSyncEnabled(false)
+            }
+            androidx.core.app.ServiceCompat.stopForeground(
+                this,
+                androidx.core.app.ServiceCompat.STOP_FOREGROUND_REMOVE,
+            )
+            isForegroundRunning = false
+            hasPendingForegroundStart = false
+            stopSelf(startId)
             return START_NOT_STICKY
         }
 
         acquireWakeLock()
-
-        val initialNotif = buildNotification("SymphonySync en segundo plano", "Sincronización LED activa")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIF_ID,
-                initialNotif,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-            )
-        } else {
-            startForeground(NOTIF_ID, initialNotif)
-        }
 
         if (observerJob == null) {
             observerJob = serviceScope.launch {
@@ -106,7 +153,104 @@ class SymphonySyncService : Service() {
             }
         }
 
+        if (wakeMonitorJob == null) {
+            wakeMonitorJob = startCarWakeMonitor(app)
+        }
+
         return START_STICKY
+    }
+
+    private fun startForegroundSafely(app: SymphonyApp, notification: Notification) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val hasBtPerm = app.syncEngine.bleManager.hasBleConnectPermission() ||
+                    app.syncEngine.bleManager.hasBleScanPermission()
+                val fgsType = if (hasBtPerm) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                }
+                startForeground(NOTIF_ID, notification, fgsType)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIF_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+                )
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+        } catch (_: Exception) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching {
+                    startForeground(
+                        NOTIF_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                    )
+                }.onFailure {
+                    runCatching { startForeground(NOTIF_ID, notification) }
+                }
+            } else {
+                runCatching { startForeground(NOTIF_ID, notification) }
+            }
+        }
+        isForegroundRunning = true
+        hasPendingForegroundStart = false
+    }
+
+    /**
+     * Monitors TS10 screen interactive edges AND wall-clock jumps caused by deep Suspend-to-RAM
+     * sleep when the car is turned off and turned back on later.
+     */
+    private fun startCarWakeMonitor(app: SymphonyApp): Job = serviceScope.launch {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        var lastTickWallMs = System.currentTimeMillis()
+        var nonInteractiveSinceWallMs = 0L
+        var sleepArmed = false
+
+        while (isActive) {
+            delay(1500L)
+            val nowWall = System.currentTimeMillis()
+            val gapMs = nowWall - lastTickWallMs
+            lastTickWallMs = nowWall
+
+            val interactive = pm?.isInteractive != false
+
+            // 1) CPU froze in Suspend-to-RAM (ACC OFF) for >= 15s and just resumed
+            if (gapMs >= 15_000L) {
+                nonInteractiveSinceWallMs = 0L
+                sleepArmed = false
+                if (interactive) {
+                    app.syncEngine.onCarWakeFromServiceMonitor(
+                        reason = "suspend_resume_${gapMs / 1000}s",
+                    )
+                } else {
+                    app.syncEngine.markCarEnteredSleep()
+                    sleepArmed = true
+                    nonInteractiveSinceWallMs = nowWall - gapMs
+                }
+                continue
+            }
+
+            // 2) Display turned off (e.g. parked/ACC off) for >= 15s, then turned back on
+            if (!interactive) {
+                if (nonInteractiveSinceWallMs == 0L) {
+                    nonInteractiveSinceWallMs = nowWall
+                } else if (!sleepArmed && (nowWall - nonInteractiveSinceWallMs) >= 15_000L) {
+                    sleepArmed = true
+                    app.syncEngine.markCarEnteredSleep()
+                }
+            } else {
+                if (sleepArmed) {
+                    sleepArmed = false
+                    nonInteractiveSinceWallMs = 0L
+                    app.syncEngine.onCarWakeFromServiceMonitor(reason = "screen_interactive_wake")
+                } else {
+                    nonInteractiveSinceWallMs = 0L
+                }
+            }
+        }
     }
 
     private fun acquireWakeLock() {
@@ -177,7 +321,11 @@ class SymphonySyncService : Service() {
     }
 
     override fun onDestroy() {
+        isForegroundRunning = false
+        hasPendingForegroundStart = false
+        pendingStopAfterStart = false
         observerJob?.cancel()
+        wakeMonitorJob?.cancel()
         releaseWakeLock()
         serviceScope.cancel()
         super.onDestroy()

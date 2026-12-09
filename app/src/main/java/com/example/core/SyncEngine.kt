@@ -25,6 +25,8 @@ import com.example.spotify.AlbumPaletteExtractor
 import com.example.spotify.CoverPalette
 import com.example.spotify.SpotifyRepository
 import com.example.spotify.SpotifyTrack
+import com.example.spotify.TrackBeatAnalyzer
+import com.example.spotify.TrackBeatData
 import com.example.spotify.TrackPollResult
 import com.example.update.GitHubUpdateChecker
 import com.example.update.UpdateCheckState
@@ -53,6 +55,9 @@ data class LivePlaybackState(
     val activePaletteSlot: Int = 0,
     val liveLedArgb: Int = 0xFF00E1FF.toInt(),
     val liveBrightnessPercent: Int = 85,
+    val detectedBpm: Float? = null,
+    val beatSourceLabel: String? = null,
+    val beatData: TrackBeatData? = null,
     val spotifyStatusMessage: String? = null,
     val isAuthBusy: Boolean = false,
     val authFeedback: String? = null,
@@ -79,6 +84,7 @@ class SyncEngine(
     val updateState: StateFlow<UpdateCheckState> = _updateState.asStateFlow()
 
     private var pollJob: Job? = null
+    private var beatLookupJob: Job? = null
     private var animationJob: Job? = null
     private var reconnectJob: Job? = null
     private var retryLaunchJob: Job? = null
@@ -96,6 +102,9 @@ class SyncEngine(
 
     @Volatile
     private var autoOpenHandledForCurrentWake: Boolean = false
+
+    @Volatile
+    private var bootAutoMinimizeConsumed: Boolean = false
 
     @Volatile
     private var lastScreenOffElapsedMs: Long = 0L
@@ -175,8 +184,11 @@ class SyncEngine(
         if (!saved.powerOn) return
 
         delay(420L)
+        // Keep hardware brightness at 100% headroom for animated modes (Latido / Flujo Suave)
+        // so PWM scaling via RGB achieves crisp 1%..100% dynamic beat contrast without double dimming.
+        val hwBrightness = if (saved.coverSyncStyle == CoverSyncStyle.FIJO) saved.brightness else 100
         bleManager.sendControlPacketsAll { profile ->
-            LedProtocol.buildBrightnessPackets(profile, saved.brightness)
+            LedProtocol.buildBrightnessPackets(profile, hwBrightness)
         }
         delay(260L)
 
@@ -314,8 +326,10 @@ class SyncEngine(
 
                         var updatedPalette = _playback.value.palette
                         var updatedSlot = _playback.value.activePaletteSlot
+                        var updatedBeatData = _playback.value.beatData
                         if (isNewTrack) {
                             lastTrackKey = key
+                            updatedBeatData = null
                             val coverUrl = track.coverThumbUrl ?: track.coverLargeUrl
                             if (!coverUrl.isNullOrBlank() && coverUrl != lastCoverUrl) {
                                 lastCoverUrl = coverUrl
@@ -332,6 +346,26 @@ class SyncEngine(
                                     "S=${hex6(updatedPalette.secondaryArgb)} " +
                                     "A=${hex6(updatedPalette.accentArgb)}",
                             )
+
+                            beatLookupJob?.cancel()
+                            beatLookupJob = scope.launch {
+                                val resolvedBeat = spotifyRepository.fetchTrackBeatData(track)
+                                if (lastTrackKey == key && resolvedBeat != null) {
+                                    DiagnosticLogger.log(
+                                        "COLOR",
+                                        "BPM '${track.title}' -> ${resolvedBeat.bpm.roundToInt()} BPM (${resolvedBeat.sourceLabel}, beats=${resolvedBeat.beatStartsMs.size})",
+                                    )
+                                    _playback.update { st ->
+                                        if (st.track?.id == track.id) {
+                                            st.copy(
+                                                beatData = resolvedBeat,
+                                                detectedBpm = resolvedBeat.bpm,
+                                                beatSourceLabel = resolvedBeat.sourceLabel,
+                                            )
+                                        } else st
+                                    }
+                                }
+                            }
                         }
 
                         _playback.update {
@@ -339,6 +373,9 @@ class SyncEngine(
                                 track = track,
                                 palette = updatedPalette,
                                 activePaletteSlot = updatedSlot,
+                                beatData = if (isNewTrack) updatedBeatData else it.beatData,
+                                detectedBpm = if (isNewTrack) updatedBeatData?.bpm else it.detectedBpm,
+                                beatSourceLabel = if (isNewTrack) updatedBeatData?.sourceLabel else it.beatSourceLabel,
                                 spotifyStatusMessage = if (track.isPlaying) null else "En pausa en Spotify",
                             )
                         }
@@ -347,9 +384,13 @@ class SyncEngine(
                     }
 
                     TrackPollResult.NothingPlaying -> {
+                        beatLookupJob?.cancel()
                         _playback.update {
                             it.copy(
                                 track = null,
+                                beatData = null,
+                                detectedBpm = null,
+                                beatSourceLabel = null,
                                 spotifyStatusMessage = "Nada reproduciéndose en Spotify",
                             )
                         }
@@ -417,9 +458,13 @@ class SyncEngine(
                     targetSelectedColor = saved.manualColorArgb
                 }
 
-                // Smooth color glide rate (controlled by colorSmoothingSpeed 5..100)
-                val stepMs = if (saved.ultraStableLongStrips) 190L else 145L
-                val colorEase = (0.06f + (saved.colorSmoothingSpeed / 100f) * 0.26f).coerceIn(0.05f, 0.45f)
+                val stepMs = when {
+                    saved.coverSyncStyle == CoverSyncStyle.LATIDO && saved.ultraStableLongStrips -> 125L
+                    saved.coverSyncStyle == CoverSyncStyle.LATIDO -> 95L
+                    saved.ultraStableLongStrips -> 155L
+                    else -> 120L
+                }
+                val colorEase = (0.07f + (saved.colorSmoothingSpeed / 100f) * 0.28f).coerceIn(0.06f, 0.45f)
                 smoothedPrimary = AlbumPaletteExtractor.lerpRgbVibrant(smoothedPrimary, targetPrimary, colorEase)
                 smoothedSecondary = AlbumPaletteExtractor.lerpRgbVibrant(smoothedSecondary, targetSecondary, colorEase)
                 smoothedAccent = AlbumPaletteExtractor.lerpRgbVibrant(smoothedAccent, targetAccent, colorEase)
@@ -435,9 +480,29 @@ class SyncEngine(
                     colorEase,
                 )
 
-                val minFloor = (saved.pulseMinBrightness / 100f).coerceIn(0.05f, 0.75f)
+                val minFloor = (saved.pulseMinBrightness / 100f).coerceIn(0f, 0.75f)
                 val maxBrightness = saved.brightness.toFloat().coerceIn(10f, 100f)
-                val isPlaying = _playback.value.track?.isPlaying != false
+                val activeTrack = _playback.value.track
+                val activeBeatData = _playback.value.beatData
+                val isPlaying = activeTrack?.isPlaying != false
+
+                val isMusicBeatSynced = saved.coverSyncStyle == CoverSyncStyle.LATIDO &&
+                    saved.syncBeatToMusic &&
+                    activeTrack != null &&
+                    activeTrack.isPlaying &&
+                    activeBeatData != null &&
+                    activeBeatData.bpm > 30f
+
+                val effectivePhase = if (isMusicBeatSynced && activeTrack != null && activeBeatData != null) {
+                    val liveSongPosMs = activeTrack.progressMs +
+                        (SystemClock.elapsedRealtime() - activeTrack.fetchedAtElapsedMs).coerceAtLeast(0L)
+                    TrackBeatAnalyzer.computeBeatPhase(liveSongPosMs, activeBeatData, saved.beatHalfTime)
+                } else {
+                    phase
+                }
+                if (isMusicBeatSynced) {
+                    phase = effectivePhase
+                }
 
                 val outPrimary: Int
                 val outBrightness: Float
@@ -449,10 +514,15 @@ class SyncEngine(
                         } else {
                             AlbumPaletteExtractor.lerpRgbVibrant(selectedSmooth, directSlotColor, 0.5f)
                         }
-                        val envelope = computePulseEnvelope(phase, saved.pulseWaveform)
-                        val perceptual = envelope.pow(1.22f)
-                        outBrightness = (maxBrightness * (minFloor + (1f - minFloor) * perceptual))
-                            .coerceIn(5f, 100f)
+                        val envelope = computePulseEnvelope(
+                            phase = effectivePhase,
+                            waveform = saved.pulseWaveform,
+                            musicSynced = isMusicBeatSynced,
+                        )
+                        // Perceptual LED gamma curve (x^1.95) gives deep low-light troughs and punchy beat peaks
+                        val normalizedLevel = (minFloor + (1f - minFloor) * envelope).coerceIn(0f, 1f)
+                        val perceptual = normalizedLevel.pow(1.95f)
+                        outBrightness = (maxBrightness * perceptual).coerceIn(0f, 100f)
                     }
 
                     CoverSyncStyle.FLUJO_SUAVE -> {
@@ -483,16 +553,17 @@ class SyncEngine(
                     }
                 }
 
-                val outBrightnessInt = outBrightness.roundToInt().coerceIn(5, 100)
+                val minBrInt = if (saved.coverSyncStyle == CoverSyncStyle.LATIDO) 0 else 5
+                val outBrightnessInt = outBrightness.roundToInt().coerceIn(minBrInt, 100)
                 _playback.update {
                     it.copy(
                         liveLedArgb = outPrimary,
-                        liveBrightnessPercent = outBrightnessInt,
+                        liveBrightnessPercent = outBrightnessInt.coerceAtLeast(5),
                     )
                 }
 
                 val minDelta = if (saved.ultraStableLongStrips) 3 else 2
-                val minBrightDelta = if (saved.ultraStableLongStrips) 1.2f else 0.8f
+                val minBrightDelta = if (saved.ultraStableLongStrips) 1.0f else 0.7f
                 val shouldDispatch = bleState.value.isConnected && (
                     !hasSentInitial ||
                         colorDelta(outPrimary, lastSentPrimary) >= minDelta ||
@@ -518,7 +589,7 @@ class SyncEngine(
                 val playPace = if (isPlaying) 1.0f else 0.72f
                 val speedNorm = (saved.transitionSpeed / 100f).coerceIn(0.05f, 1f)
                 val cyclesPerSec = when (saved.coverSyncStyle) {
-                    CoverSyncStyle.LATIDO -> 0.09f + speedNorm.pow(1.25f) * 0.66f
+                    CoverSyncStyle.LATIDO -> 0.14f + speedNorm.pow(1.20f) * 0.96f
                     CoverSyncStyle.FLUJO_SUAVE -> if (saved.flowThreeColors) {
                         0.045f + speedNorm.pow(1.45f) * 0.48f
                     } else {
@@ -526,7 +597,9 @@ class SyncEngine(
                     }
                     CoverSyncStyle.FIJO -> 0.05f
                 }
-                phase = (phase + cyclesPerSec * dtSec * playPace) % 1f
+                if (!isMusicBeatSynced) {
+                    phase = (phase + cyclesPerSec * dtSec * playPace) % 1f
+                }
                 delay(stepMs)
             }
         }
@@ -534,36 +607,59 @@ class SyncEngine(
 
     /**
      * Smooth mathematical pulse curves with zero discontinuities.
+     * When musicSynced = true, peaks align directly onto beat start (p ≈ 0.0) so LEDs punch
+     * in lockstep with the kick/beat of the currently playing song.
      */
-    fun computePulseEnvelope(phase: Float, waveform: PulseWaveform): Float {
+    fun computePulseEnvelope(
+        phase: Float,
+        waveform: PulseWaveform,
+        musicSynced: Boolean = false,
+    ): Float {
         val p = ((phase % 1f) + 1f) % 1f
         return when (waveform) {
             PulseWaveform.SMOOTH_WAVE -> {
-                ((1.0 - cos(p * 2.0 * PI)) * 0.5).toFloat().coerceIn(0f, 1f)
+                if (musicSynced) {
+                    // Peak at p = 0.0 (downbeat), smooth exponential fall to trough around p = 0.55..0.9
+                    val punch = exp(-p * 3.8).toFloat()
+                    val wrapUp = if (p > 0.88f) ((p - 0.88f) / 0.12f) * 0.45f else 0f
+                    maxOf(punch, wrapUp).coerceIn(0f, 1f)
+                } else {
+                    ((1.0 - cos(p * 2.0 * PI)) * 0.5).toFloat().coerceIn(0f, 1f)
+                }
             }
 
             PulseWaveform.DOUBLE_HEARTBEAT -> {
-                // Realistic lub-dub double beat: peak1 @ 0.18, peak2 @ 0.38, smooth rest 0.55..1.0
-                val d1 = ((p - 0.18f) / 0.085f).toDouble()
-                val d2 = ((p - 0.39f) / 0.095f).toDouble()
+                val p1 = if (musicSynced) 0.06f else 0.18f
+                val p2 = if (musicSynced) 0.36f else 0.42f
+                val d1 = ((p - p1) / 0.115f).toDouble()
+                val d2 = ((p - p2) / 0.125f).toDouble()
                 val lub = exp(-d1 * d1)
-                val dub = 0.76 * exp(-d2 * d2)
+                val dub = 0.78 * exp(-d2 * d2)
                 maxOf(lub, dub).toFloat().coerceIn(0f, 1f)
             }
 
             PulseWaveform.DEEP_BREATH -> {
-                // Smooth rise 0.0..0.38, hold plateau 0.38..0.52, slow exhale 0.52..1.0
-                when {
-                    p < 0.38f -> {
-                        val u = p / 0.38f
-                        ((1.0 - cos(u * PI)) * 0.5).toFloat()
-                    }
-                    p < 0.52f -> 1f
-                    else -> {
-                        val u = (p - 0.52f) / 0.48f
-                        ((1.0 + cos(u * PI)) * 0.5).toFloat()
-                    }
-                }.coerceIn(0f, 1f)
+                if (musicSynced) {
+                    when {
+                        p < 0.14f -> 1f
+                        else -> {
+                            val u = (p - 0.14f) / 0.86f
+                            ((1.0 + cos(u * PI)) * 0.5).toFloat().pow(1.4f)
+                        }
+                    }.coerceIn(0f, 1f)
+                } else {
+                    when {
+                        p < 0.38f -> {
+                            val u = p / 0.38f
+                            ((1.0 - cos(u * PI)) * 0.5).toFloat()
+                        }
+                        p < 0.52f -> 1f
+                        else -> {
+                            val u = (p - 0.52f) / 0.48f
+                            ((1.0 + cos(u * PI)) * 0.5).toFloat()
+                        }
+                    }.coerceIn(0f, 1f)
+                }
             }
         }
     }
@@ -616,6 +712,39 @@ class SyncEngine(
         }
     }
 
+    fun shouldTreatColdBootLaunchAsAutoStart(intentHasCarAutoStart: Boolean): Boolean {
+        if (intentHasCarAutoStart) return true
+        val saved = _prefs.value
+        if (!saved.autoOpenOnCarStart || !saved.autoMinimizeAfterCarConnect) return false
+        if (bootAutoMinimizeConsumed) return false
+        return SystemClock.elapsedRealtime() < 180_000L
+    }
+
+    fun consumeBootAutoMinimize() {
+        bootAutoMinimizeConsumed = true
+    }
+
+    fun markCarEnteredSleep() {
+        lastScreenOffElapsedMs = SystemClock.elapsedRealtime()
+        recordSleepWallClock()
+        autoOpenHandledForCurrentWake = false
+        lastAutoLaunchElapsedMs = 0L
+        bootAutoMinimizeConsumed = false
+        retryLaunchJob?.cancel()
+        retryLaunchJob = null
+        DiagnosticLogger.log("BOOT", "Reposo coche detectado -> auto-inicio rearmado")
+    }
+
+    fun onCarWakeFromServiceMonitor(reason: String) {
+        if (isActivityVisible) return
+        autoOpenHandledForCurrentWake = false
+        lastAutoLaunchElapsedMs = 0L
+        lastScreenOffElapsedMs = 0L
+        wakePrefs.edit().remove("last_sleep_wall_ms").apply()
+        DiagnosticLogger.log("BOOT", "Monitor TS10 despertó -> $reason")
+        onCarStartedEvent(triggerOpenUi = true, reason = reason)
+    }
+
     fun onScreenOff() {
         lastScreenOffElapsedMs = SystemClock.elapsedRealtime()
         recordSleepWallClock()
@@ -623,19 +752,14 @@ class SyncEngine(
 
     fun onCarAccOff() {
         DiagnosticLogger.log("BOOT", "ACC_OFF detectado -> preparando próximo arranque")
-        lastScreenOffElapsedMs = SystemClock.elapsedRealtime()
-        recordSleepWallClock()
-        autoOpenHandledForCurrentWake = false
-        retryLaunchJob?.cancel()
-        retryLaunchJob = null
+        markCarEnteredSleep()
     }
 
     fun onBluetoothAdapterStateChanged(btState: Int) {
         when (btState) {
             BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> {
                 wasBluetoothOff = true
-                autoOpenHandledForCurrentWake = false
-                recordSleepWallClock()
+                markCarEnteredSleep()
                 bleManager.handleBluetoothAdapterStateChanged(false)
             }
 
@@ -644,11 +768,11 @@ class SyncEngine(
                 val nowWall = System.currentTimeMillis()
                 val lastSleepWall = wakePrefs.getLong("last_sleep_wall_ms", 0L)
                 val lastLaunchWall = wakePrefs.getLong("last_launch_wall_ms", 0L)
-                val sleptWall = lastSleepWall > 0L && (nowWall - lastSleepWall) >= 45_000L
+                val sleptWall = lastSleepWall > 0L && (nowWall - lastSleepWall) >= 15_000L
                 val freshBoot = SystemClock.elapsedRealtime() < 180_000L &&
-                    (lastLaunchWall == 0L || (nowWall - lastLaunchWall) >= 45_000L)
+                    (lastLaunchWall == 0L || (nowWall - lastLaunchWall) >= 20_000L)
                 val freshProcessWake = !wasBluetoothOff && lastScreenOffElapsedMs == 0L &&
-                    (lastLaunchWall == 0L || (nowWall - lastLaunchWall) >= 90_000L)
+                    (lastLaunchWall == 0L || (nowWall - lastLaunchWall) >= 60_000L)
                 val wokeFromBtSleep = (wasBluetoothOff || sleptWall || freshBoot || freshProcessWake) &&
                     !isActivityVisible && !autoOpenHandledForCurrentWake
                 wasBluetoothOff = false
@@ -674,13 +798,13 @@ class SyncEngine(
         val lastSleepWall = wakePrefs.getLong("last_sleep_wall_ms", 0L)
         val lastLaunchWall = wakePrefs.getLong("last_launch_wall_ms", 0L)
 
-        val sleptElapsed = lastScreenOffElapsedMs > 0L && (elapsed - lastScreenOffElapsedMs) >= 45_000L
-        val sleptWall = lastSleepWall > 0L && (nowWall - lastSleepWall) >= 45_000L
+        val sleptElapsed = lastScreenOffElapsedMs > 0L && (elapsed - lastScreenOffElapsedMs) >= 15_000L
+        val sleptWall = lastSleepWall > 0L && (nowWall - lastSleepWall) >= 15_000L
         val freshBoot = elapsed < 180_000L &&
-            (lastLaunchWall == 0L || (nowWall - lastLaunchWall) >= 45_000L)
+            (lastLaunchWall == 0L || (nowWall - lastLaunchWall) >= 20_000L)
         // TS10 deep sleep often freezes CPU before ACTION_SCREEN_OFF is delivered or kills the process
         val missedScreenOffWake = !requireExplicitSleep && lastScreenOffElapsedMs == 0L &&
-            (lastLaunchWall == 0L || (nowWall - lastLaunchWall) >= 120_000L)
+            (lastLaunchWall == 0L || (nowWall - lastLaunchWall) >= 45_000L)
 
         val wakeDetected = sleptElapsed || sleptWall || freshBoot || missedScreenOffWake
         if (wakeDetected) {
@@ -710,7 +834,9 @@ class SyncEngine(
                 val isBootOrAccAction = reason.contains("BOOT", ignoreCase = true) ||
                     reason.contains("ACC", ignoreCase = true) ||
                     reason.contains("POWERON", ignoreCase = true) ||
-                    reason.contains("USER_PRESENT", ignoreCase = true)
+                    reason.contains("USER_PRESENT", ignoreCase = true) ||
+                    reason.contains("suspend_resume", ignoreCase = true) ||
+                    reason.contains("screen_interactive", ignoreCase = true)
                 if (isBootOrAccAction) {
                     autoOpenHandledForCurrentWake = false
                 }
@@ -719,6 +845,7 @@ class SyncEngine(
                 _prefs.value = saved
                 bleManager.setSelectedProfile(ProtocolProfile.fromId(saved.protocolId))
                 bleManager.setDeviceOverrides(saved.deviceProfiles, saved.deviceColorOrders)
+                bleManager.setUltraStableLongStrips(saved.ultraStableLongStrips)
                 bleManager.refreshAdapterState()
 
                 DiagnosticLogger.log(
@@ -743,8 +870,8 @@ class SyncEngine(
                 }
 
                 if (triggerOpenUi && saved.autoOpenOnCarStart && !autoOpenHandledForCurrentWake) {
-                    if (isBootOrAccAction) {
-                        delay(1500L)
+                    if (reason.contains("BOOT", ignoreCase = true) || reason.contains("ACC", ignoreCase = true)) {
+                        delay(800L)
                     }
                     launchMainActivityForCarStart(retryIfCovered = true)
                 }
@@ -876,17 +1003,10 @@ class SyncEngine(
             (saved.isSpotifyLoggedIn || bleState.value.isConnected || hasSavedAutoConnect)) ||
             forceKeepAliveForAutoConnect
 
-        val intent = Intent(appContext, SymphonySyncService::class.java)
-        runCatching {
-            if (shouldRunService) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    appContext.startForegroundService(intent)
-                } else {
-                    appContext.startService(intent)
-                }
-            } else {
-                appContext.stopService(intent)
-            }
+        if (shouldRunService) {
+            SymphonySyncService.requestStart(appContext)
+        } else {
+            SymphonySyncService.requestStop(appContext)
         }
     }
 
@@ -906,9 +1026,10 @@ class SyncEngine(
         }.ifBlank { "Ninguno conectado (guardados=${saved.savedBleDevices.size})" }
 
         val palStr = "P=${hex6(pb.palette.primaryArgb)} S=${hex6(pb.palette.secondaryArgb)} A=${hex6(pb.palette.accentArgb)} slot=${pb.activePaletteSlot}"
+        val bpmStr = pb.detectedBpm?.let { "${it.roundToInt()}BPM(${pb.beatSourceLabel ?: "-"})" } ?: "sin-BPM"
         val header = listOf(
-            "TS10 Permisos: BT_ON=${ble.isBluetoothEnabled} Overlay=$hasOverlay SinAhorro=$isNoBattery AutoOpen=${saved.autoOpenOnCarStart}",
-            "Estado LED: power=${saved.powerOn} sync=${saved.syncEnabled} modo=${saved.coverSyncStyle.id} onda=${saved.pulseWaveform.id}",
+            "TS10 Permisos: BT_ON=${ble.isBluetoothEnabled} Overlay=$hasOverlay SinAhorro=$isNoBattery AutoOpen=${saved.autoOpenOnCarStart} AutoMin=${saved.autoMinimizeAfterCarConnect}",
+            "Estado LED: power=${saved.powerOn} sync=${saved.syncEnabled} modo=${saved.coverSyncStyle.id} onda=${saved.pulseWaveform.id} beatSync=${saved.syncBeatToMusic}(half=${saved.beatHalfTime}) $bpmStr",
             "Ajustes: brillo=${saved.brightness}% minPulso=${saved.pulseMinBrightness}% vel=${saved.transitionSpeed} suavColor=${saved.colorSmoothingSpeed} pureCal=${saved.pureLedCalibration} balTiras=${saved.stripBalancePercent}% ultraEstable=${saved.ultraStableLongStrips}",
             "Color vivo: ${hex6(pb.liveLedArgb)} @ ${pb.liveBrightnessPercent}% | Paleta: $palStr",
             "Track: ${pb.track?.title ?: "Ninguno"} (${pb.track?.id ?: "-"})",
@@ -940,14 +1061,15 @@ class SyncEngine(
         val clamped = percent.coerceIn(10, 100)
         scope.launch {
             prefsStore.setBrightness(clamped)
+            val saved = _prefs.value.copy(brightness = clamped)
+            val hwBrightness = if (saved.coverSyncStyle == CoverSyncStyle.FIJO) clamped else 100
             bleManager.sendControlPacketsAll { profile ->
-                LedProtocol.buildBrightnessPackets(profile, clamped)
+                LedProtocol.buildBrightnessPackets(profile, hwBrightness)
             }
-            if (_prefs.value.powerOn) {
-                delay(90L)
-                val saved = _prefs.value
+            if (saved.powerOn && saved.coverSyncStyle == CoverSyncStyle.FIJO) {
+                delay(75L)
                 val color = if (saved.syncEnabled) _playback.value.liveLedArgb else saved.manualColorArgb
-                sendColorWithPrefs(color, saved.copy(brightness = clamped))
+                sendColorWithPrefs(color, saved)
             }
         }
     }
@@ -1001,14 +1123,21 @@ class SyncEngine(
             prefsStore.setCoverSyncStyle(style)
             DiagnosticLogger.log("SYNC", "Modo cambiado a ${style.id}")
             val saved = _prefs.value.copy(coverSyncStyle = style)
-            if (saved.powerOn && !saved.syncEnabled && style == CoverSyncStyle.FIJO) {
-                _playback.update {
-                    it.copy(
-                        liveLedArgb = saved.manualColorArgb,
-                        liveBrightnessPercent = saved.brightness,
-                    )
+            if (saved.powerOn) {
+                val hwBrightness = if (style == CoverSyncStyle.FIJO) saved.brightness else 100
+                bleManager.sendControlPacketsAll { profile ->
+                    LedProtocol.buildBrightnessPackets(profile, hwBrightness)
                 }
-                sendColorWithPrefs(saved.manualColorArgb, saved)
+                if (!saved.syncEnabled && style == CoverSyncStyle.FIJO) {
+                    delay(75L)
+                    _playback.update {
+                        it.copy(
+                            liveLedArgb = saved.manualColorArgb,
+                            liveBrightnessPercent = saved.brightness,
+                        )
+                    }
+                    sendColorWithPrefs(saved.manualColorArgb, saved)
+                }
             }
         }
     }
@@ -1017,6 +1146,20 @@ class SyncEngine(
         scope.launch {
             prefsStore.setPulseWaveform(waveform)
             DiagnosticLogger.log("SYNC", "Curva de latido -> ${waveform.id}")
+        }
+    }
+
+    fun setSyncBeatToMusic(enabled: Boolean) {
+        scope.launch {
+            prefsStore.setSyncBeatToMusic(enabled)
+            DiagnosticLogger.log("BEAT", "Sincronización BPM con canción -> $enabled")
+        }
+    }
+
+    fun setBeatHalfTime(halfTime: Boolean) {
+        scope.launch {
+            prefsStore.setBeatHalfTime(halfTime)
+            DiagnosticLogger.log("BEAT", "Cadencia latido musical -> ${if (halfTime) "1/2x suave" else "1x cada beat"}")
         }
     }
 
@@ -1256,6 +1399,8 @@ class SyncEngine(
 
     fun logoutSpotify(eraseCredentialsToo: Boolean) {
         scope.launch {
+            beatLookupJob?.cancel()
+            beatLookupJob = null
             lastTrackKey = null
             lastCoverUrl = null
             if (eraseCredentialsToo) {
