@@ -33,12 +33,12 @@ class TrackBeatAnalyzer(private val client: OkHttpClient) {
         spotifyAccessToken: String?,
     ): TrackBeatData? {
         val cacheKey = track.id.ifBlank { "${track.title}|${track.artist}" }
-        if (cache.containsKey(cacheKey)) {
-            return cache[cacheKey]
-        }
+        cache[cacheKey]?.let { return it }
 
         val resolved = resolveUncached(track, spotifyAccessToken)
-        cache[cacheKey] = resolved
+        if (resolved != null) {
+            cache[cacheKey] = resolved
+        }
         return resolved
     }
 
@@ -136,38 +136,41 @@ class TrackBeatAnalyzer(private val client: OkHttpClient) {
         for (query in queries) {
             val encoded = URLEncoder.encode(query, "UTF-8")
             val searchReq = Request.Builder()
-                .url("https://api.deezer.com/search?q=$encoded&limit=3")
+                .url("https://api.deezer.com/search?q=$encoded&limit=5")
                 .build()
 
-            val deezerTrackId = runCatching {
+            val candidateIds = runCatching {
                 client.newCall(searchReq).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use null
+                    if (!resp.isSuccessful) return@use emptyList()
                     val raw = resp.body?.string().orEmpty()
-                    val data = JSONObject(raw).optJSONArray("data") ?: return@use null
-                    if (data.length() == 0) return@use null
-                    data.optJSONObject(0)?.optLong("id", 0L)?.takeIf { it > 0L }
+                    val data = JSONObject(raw).optJSONArray("data") ?: return@use emptyList()
+                    (0 until minOf(data.length(), 5)).mapNotNull { idx ->
+                        data.optJSONObject(idx)?.optLong("id", 0L)?.takeIf { it > 0L }
+                    }
                 }
-            }.getOrNull() ?: continue
+            }.getOrDefault(emptyList())
 
-            val detailReq = Request.Builder()
-                .url("https://api.deezer.com/track/$deezerTrackId")
-                .build()
+            for (deezerTrackId in candidateIds) {
+                val detailReq = Request.Builder()
+                    .url("https://api.deezer.com/track/$deezerTrackId")
+                    .build()
 
-            val bpm = runCatching {
-                client.newCall(detailReq).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use 0f
-                    val raw = resp.body?.string().orEmpty()
-                    JSONObject(raw).optDouble("bpm", 0.0).toFloat()
+                val bpm = runCatching {
+                    client.newCall(detailReq).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use 0f
+                        val raw = resp.body?.string().orEmpty()
+                        JSONObject(raw).optDouble("bpm", 0.0).toFloat()
+                    }
+                }.getOrDefault(0f)
+
+                if (bpm in 40f..230f) {
+                    return TrackBeatData(
+                        trackId = trackId,
+                        bpm = bpm,
+                        energy = 0.76f,
+                        sourceLabel = "BPM Canción",
+                    )
                 }
-            }.getOrDefault(0f)
-
-            if (bpm in 40f..230f) {
-                return TrackBeatData(
-                    trackId = trackId,
-                    bpm = bpm,
-                    energy = 0.76f,
-                    sourceLabel = "BPM Canción",
-                )
             }
         }
         return null

@@ -14,6 +14,7 @@ import okhttp3.Request
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class SpotifyTrack(
@@ -58,6 +59,7 @@ class SpotifyRepository(private val prefsStore: PrefsStore) {
 
     private val refreshMutex = Mutex()
     private val beatAnalyzer = TrackBeatAnalyzer(client)
+    private val paletteCache = ConcurrentHashMap<String, CoverPalette>()
     private var pendingOAuthState: String? = null
 
     fun createAuthorizationUrl(clientId: String): String {
@@ -307,14 +309,20 @@ class SpotifyRepository(private val prefsStore: PrefsStore) {
     }
 
     suspend fun extractPaletteFromCoverUrl(url: String): CoverPalette = withContext(Dispatchers.IO) {
+        paletteCache[url]?.let { return@withContext it }
         val req = Request.Builder().url(url).build()
-        runCatching {
+        val extracted = runCatching {
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use CoverPalette.Default
-                val bytes = resp.body?.bytes() ?: return@use CoverPalette.Default
+                if (!resp.isSuccessful) return@use null
+                val bytes = resp.body?.bytes() ?: return@use null
                 AlbumPaletteExtractor.extractFromBytes(bytes)
             }
-        }.getOrDefault(CoverPalette.Default)
+        }.getOrNull() ?: return@withContext CoverPalette.Default
+        if (paletteCache.size >= 80) {
+            paletteCache.clear()
+        }
+        paletteCache[url] = extracted
+        extracted
     }
 
     suspend fun fetchTrackBeatData(track: SpotifyTrack): TrackBeatData? = withContext(Dispatchers.IO) {

@@ -170,7 +170,7 @@ class ExampleUnitTest {
         assertTrue(defaults.ultraStableLongStrips)
         assertEquals(12, defaults.pulseMinBrightness)
         assertTrue(defaults.syncBeatToMusic)
-        assertFalse(defaults.beatHalfTime)
+        assertTrue(defaults.beatHalfTime)
         assertEquals(CoverSyncStyle.LATIDO, defaults.coverSyncStyle)
         assertEquals(3, CoverSyncStyle.entries.size)
         assertEquals(CoverSyncStyle.LATIDO, CoverSyncStyle.fromId("primary_pulse"))
@@ -443,5 +443,14 @@ class ExampleUnitTest {
         assertEquals(255, pkts[0][4].toInt() and 0xFF)
         assertEquals(0, pkts[0][5].toInt() and 0xFF)
         assertEquals(pkts[0][4], pkts[1][5])
+    }
+
+    @Test
+    fun `music beat phase stays continuous across downbeat and half-time cadence`() {
+        val trackBeats = TrackBeatData(trackId = "t1", bpm = 128f)
+        val p0 = TrackBeatAnalyzer.computeBeatPhase(0L, trackBeats, halfTime = true)
+        val pMid = TrackBeatAnalyzer.computeBeatPhase(468L, trackBeats, halfTime = true)
+        assertEquals(0f, p0, 0.02f)
+        assertTrue("Half-time beat midpoint ($pMid) should hit ~0.5 trough smoothly", pMid in 0.45f..0.55f)
     }
 }

@@ -88,6 +88,8 @@ class SyncEngine(
     private var animationJob: Job? = null
     private var reconnectJob: Job? = null
     private var retryLaunchJob: Job? = null
+    private var brightnessControlJob: Job? = null
+    private var lastSentHwBrightness: Int = -1
     private var lastTrackKey: String? = null
     private var lastCoverUrl: String? = null
     private var autoConnectAttempted = false
@@ -183,20 +185,23 @@ class SyncEngine(
         bleManager.sendPowerAll(saved.powerOn)
         if (!saved.powerOn) return
 
-        delay(420L)
+        delay(520L)
         // Keep hardware brightness at 100% headroom for animated modes (Latido / Flujo Suave)
-        // so PWM scaling via RGB achieves crisp 1%..100% dynamic beat contrast without double dimming.
+        // so PWM scaling via RGB achieves crisp dynamic beat contrast without double dimming.
         val hwBrightness = if (saved.coverSyncStyle == CoverSyncStyle.FIJO) saved.brightness else 100
+        lastSentHwBrightness = hwBrightness
         bleManager.sendControlPacketsAll { profile ->
             LedProtocol.buildBrightnessPackets(profile, hwBrightness)
         }
-        delay(260L)
+        delay(280L)
 
-        val targetColor = when {
-            saved.syncEnabled -> if (_playback.value.track != null) _playback.value.liveLedArgb else saved.lastLiveLedArgb
-            else -> saved.manualColorArgb
+        if (saved.coverSyncStyle == CoverSyncStyle.FIJO) {
+            val targetColor = when {
+                saved.syncEnabled -> if (_playback.value.track != null) _playback.value.liveLedArgb else saved.lastLiveLedArgb
+                else -> saved.manualColorArgb
+            }
+            sendColorWithPrefs(targetColor, saved)
         }
-        sendColorWithPrefs(targetColor, saved)
     }
 
     private fun connectAllSavedDevicesStaggered(saved: SavedAppPrefs = _prefs.value) {
@@ -211,15 +216,12 @@ class SyncEngine(
                 scheduleAutoReconnectIfNeeded(aggressiveCarStart = true)
                 return@launch
             }
-            val devices = saved.savedBleDevices.filter { !bleManager.isManuallyDisconnected(it.address) }
+            val devices = saved.savedBleDevices
+                .filter { !bleManager.isManuallyDisconnected(it.address) }
+                .map { it.address to it.name }
             if (devices.isEmpty()) return@launch
 
-            bleManager.warmupScanBeforeReconnect(1800L)
-            devices.forEach { dev ->
-                if (!bleManager.isManuallyDisconnected(dev.address)) {
-                    bleManager.connectSequential(dev.address, dev.name)
-                }
-            }
+            bleManager.connectSavedBatchSequential(devices, warmupMs = 1600L)
             scheduleAutoReconnectIfNeeded(aggressiveCarStart = true)
         }
     }
@@ -240,9 +242,9 @@ class SyncEngine(
         }
         reconnectJob = scope.launch {
             val steps = if (aggressiveCarStart) {
-                listOf(1500L, 2500L, 3500L, 5000L, 7000L, 10_000L, 12_000L)
+                listOf(2200L, 3500L, 5000L, 7000L, 10_000L, 12_000L)
             } else {
-                listOf(3500L, 5000L, 8000L, 12_000L)
+                listOf(4000L, 6000L, 9000L, 12_000L)
             }
             var stepIdx = 0
             while (isActive) {
@@ -261,16 +263,15 @@ class SyncEngine(
                 }
 
                 val currentBle = bleState.value
-                val pending = currentSaved.savedBleDevices.filter { dev ->
-                    !bleManager.isManuallyDisconnected(dev.address) &&
-                        currentBle.devicesByAddress[dev.address] == null
-                }
+                val pending = currentSaved.savedBleDevices
+                    .filter { dev ->
+                        !bleManager.isManuallyDisconnected(dev.address) &&
+                            currentBle.devicesByAddress[dev.address] == null
+                    }
+                    .map { it.address to it.name }
                 if (pending.isEmpty()) break
 
-                bleManager.warmupScanBeforeReconnect(1800L)
-                pending.forEach { dev ->
-                    bleManager.connectSequential(dev.address, dev.name)
-                }
+                bleManager.connectSavedBatchSequential(pending, warmupMs = 1500L)
             }
         }
     }
@@ -430,6 +431,7 @@ class SyncEngine(
             var smoothedAccent = _playback.value.palette.accentArgb
             var lastSentPrimary = 0
             var lastSentBrightness = -1f
+            var lastConnectedCount = 0
             var hasSentInitial = false
 
             while (isActive) {
@@ -459,10 +461,10 @@ class SyncEngine(
                 }
 
                 val stepMs = when {
-                    saved.coverSyncStyle == CoverSyncStyle.LATIDO && saved.ultraStableLongStrips -> 125L
-                    saved.coverSyncStyle == CoverSyncStyle.LATIDO -> 95L
-                    saved.ultraStableLongStrips -> 155L
-                    else -> 120L
+                    saved.coverSyncStyle == CoverSyncStyle.LATIDO && saved.ultraStableLongStrips -> 135L
+                    saved.coverSyncStyle == CoverSyncStyle.LATIDO -> 105L
+                    saved.ultraStableLongStrips -> 165L
+                    else -> 130L
                 }
                 val colorEase = (0.07f + (saved.colorSmoothingSpeed / 100f) * 0.28f).coerceIn(0.06f, 0.45f)
                 smoothedPrimary = AlbumPaletteExtractor.lerpRgbVibrant(smoothedPrimary, targetPrimary, colorEase)
@@ -480,7 +482,8 @@ class SyncEngine(
                     colorEase,
                 )
 
-                val minFloor = (saved.pulseMinBrightness / 100f).coerceIn(0f, 0.75f)
+                val isZeroFloor = saved.pulseMinBrightness == 0
+                val minFloor = if (isZeroFloor) 0f else (saved.pulseMinBrightness / 100f).coerceIn(0.12f, 0.75f)
                 val maxBrightness = saved.brightness.toFloat().coerceIn(10f, 100f)
                 val activeTrack = _playback.value.track
                 val activeBeatData = _playback.value.beatData
@@ -519,10 +522,16 @@ class SyncEngine(
                             waveform = saved.pulseWaveform,
                             musicSynced = isMusicBeatSynced,
                         )
-                        // Perceptual LED gamma curve (x^1.95) gives deep low-light troughs and punchy beat peaks
+                        // Gentle perceptual gamma (x^1.28) keeps deep contrast without dropping
+                        // into unstable PWM 0..6 diode-flicker zones unless user explicitly sets 0%.
                         val normalizedLevel = (minFloor + (1f - minFloor) * envelope).coerceIn(0f, 1f)
-                        val perceptual = normalizedLevel.pow(1.95f)
-                        outBrightness = (maxBrightness * perceptual).coerceIn(0f, 100f)
+                        val perceptual = normalizedLevel.pow(1.28f)
+                        val rawBright = maxBrightness * perceptual
+                        outBrightness = if (isZeroFloor) {
+                            rawBright.coerceIn(0f, 100f)
+                        } else {
+                            rawBright.coerceIn(10f.coerceAtMost(maxBrightness), 100f)
+                        }
                     }
 
                     CoverSyncStyle.FLUJO_SUAVE -> {
@@ -544,7 +553,7 @@ class SyncEngine(
                         val breathDepth = (saved.flowPulseDepth / 100f).coerceIn(0f, 0.65f)
                         val waveB = ((1.0 - cos(phase * 2.0 * PI)) * 0.5).toFloat()
                         val factor = 1f - breathDepth + (breathDepth * waveB)
-                        outBrightness = (maxBrightness * factor).coerceIn(5f, 100f)
+                        outBrightness = (maxBrightness * factor).coerceIn(10f.coerceAtMost(maxBrightness), 100f)
                     }
 
                     CoverSyncStyle.FIJO -> {
@@ -553,25 +562,28 @@ class SyncEngine(
                     }
                 }
 
-                val minBrInt = if (saved.coverSyncStyle == CoverSyncStyle.LATIDO) 0 else 5
-                val outBrightnessInt = outBrightness.roundToInt().coerceIn(minBrInt, 100)
+                val minBrInt = if (saved.coverSyncStyle == CoverSyncStyle.LATIDO && isZeroFloor) 0 else 10
+                val outBrightnessInt = outBrightness.roundToInt().coerceIn(minBrInt.coerceAtMost(saved.brightness), 100)
                 _playback.update {
                     it.copy(
                         liveLedArgb = outPrimary,
-                        liveBrightnessPercent = outBrightnessInt.coerceAtLeast(5),
+                        liveBrightnessPercent = outBrightnessInt.coerceAtLeast(8),
                     )
                 }
 
+                val connectedNow = bleState.value.connectedCount
                 val minDelta = if (saved.ultraStableLongStrips) 3 else 2
-                val minBrightDelta = if (saved.ultraStableLongStrips) 1.0f else 0.7f
-                val shouldDispatch = bleState.value.isConnected && (
+                val minBrightDelta = if (saved.ultraStableLongStrips) 1.6f else 1.0f
+                val shouldDispatch = connectedNow > 0 && (
                     !hasSentInitial ||
+                        connectedNow != lastConnectedCount ||
                         colorDelta(outPrimary, lastSentPrimary) >= minDelta ||
                         abs(outBrightness - lastSentBrightness) >= minBrightDelta
                     )
 
                 if (shouldDispatch) {
                     hasSentInitial = true
+                    lastConnectedCount = connectedNow
                     lastSentPrimary = outPrimary
                     lastSentBrightness = outBrightness
                     bleManager.sendLiveColors(
@@ -583,17 +595,19 @@ class SyncEngine(
                         pureLedCalibration = saved.pureLedCalibration,
                         stripBalancePercent = saved.stripBalancePercent,
                     )
+                } else if (connectedNow == 0) {
+                    lastConnectedCount = 0
                 }
 
                 val dtSec = stepMs / 1000f
                 val playPace = if (isPlaying) 1.0f else 0.72f
                 val speedNorm = (saved.transitionSpeed / 100f).coerceIn(0.05f, 1f)
                 val cyclesPerSec = when (saved.coverSyncStyle) {
-                    CoverSyncStyle.LATIDO -> 0.14f + speedNorm.pow(1.20f) * 0.96f
+                    CoverSyncStyle.LATIDO -> 0.14f + speedNorm.pow(1.20f) * 0.86f
                     CoverSyncStyle.FLUJO_SUAVE -> if (saved.flowThreeColors) {
-                        0.045f + speedNorm.pow(1.45f) * 0.48f
+                        0.045f + speedNorm.pow(1.45f) * 0.45f
                     } else {
-                        0.06f + speedNorm.pow(1.45f) * 0.56f
+                        0.06f + speedNorm.pow(1.45f) * 0.52f
                     }
                     CoverSyncStyle.FIJO -> 0.05f
                 }
@@ -607,8 +621,8 @@ class SyncEngine(
 
     /**
      * Smooth mathematical pulse curves with zero discontinuities.
-     * When musicSynced = true, peaks align directly onto beat start (p ≈ 0.0) so LEDs punch
-     * in lockstep with the kick/beat of the currently playing song.
+     * When musicSynced = true, peaks align cleanly onto beat start (p ≈ 0.0) with wide
+     * BLE-friendly lobes so ~5-7 Hz frames render every rise and fall without aliasing.
      */
     fun computePulseEnvelope(
         phase: Float,
@@ -619,10 +633,8 @@ class SyncEngine(
         return when (waveform) {
             PulseWaveform.SMOOTH_WAVE -> {
                 if (musicSynced) {
-                    // Peak at p = 0.0 (downbeat), smooth exponential fall to trough around p = 0.55..0.9
-                    val punch = exp(-p * 3.8).toFloat()
-                    val wrapUp = if (p > 0.88f) ((p - 0.88f) / 0.12f) * 0.45f else 0f
-                    maxOf(punch, wrapUp).coerceIn(0f, 1f)
+                    // Cosine locked to p = 0.0 downbeat peak and p = 0.5 smooth trough
+                    ((1.0 + cos(p * 2.0 * PI)) * 0.5).toFloat().coerceIn(0f, 1f)
                 } else {
                     ((1.0 - cos(p * 2.0 * PI)) * 0.5).toFloat().coerceIn(0f, 1f)
                 }
@@ -630,9 +642,11 @@ class SyncEngine(
 
             PulseWaveform.DOUBLE_HEARTBEAT -> {
                 val p1 = if (musicSynced) 0.06f else 0.18f
-                val p2 = if (musicSynced) 0.36f else 0.42f
-                val d1 = ((p - p1) / 0.115f).toDouble()
-                val d2 = ((p - p2) / 0.125f).toDouble()
+                val p2 = if (musicSynced) 0.40f else 0.44f
+                val w1 = if (musicSynced) 0.155f else 0.135f
+                val w2 = if (musicSynced) 0.165f else 0.145f
+                val d1 = ((p - p1) / w1).toDouble()
+                val d2 = ((p - p2) / w2).toDouble()
                 val lub = exp(-d1 * d1)
                 val dub = 0.78 * exp(-d2 * d2)
                 maxOf(lub, dub).toFloat().coerceIn(0f, 1f)
@@ -641,10 +655,10 @@ class SyncEngine(
             PulseWaveform.DEEP_BREATH -> {
                 if (musicSynced) {
                     when {
-                        p < 0.14f -> 1f
+                        p < 0.18f -> 1f
                         else -> {
-                            val u = (p - 0.14f) / 0.86f
-                            ((1.0 + cos(u * PI)) * 0.5).toFloat().pow(1.4f)
+                            val u = (p - 0.18f) / 0.82f
+                            ((1.0 + cos(u * PI)) * 0.5).toFloat().pow(1.25f)
                         }
                     }.coerceIn(0f, 1f)
                 } else {
@@ -1052,6 +1066,7 @@ class SyncEngine(
             if (on) {
                 restoreSavedConfigurationToControllers(saved)
             } else {
+                lastSentHwBrightness = -1
                 bleManager.sendPowerAll(false)
             }
         }
@@ -1059,16 +1074,22 @@ class SyncEngine(
 
     fun setBrightness(percent: Int) {
         val clamped = percent.coerceIn(10, 100)
-        scope.launch {
+        brightnessControlJob?.cancel()
+        brightnessControlJob = scope.launch {
             prefsStore.setBrightness(clamped)
+            delay(85L)
             val saved = _prefs.value.copy(brightness = clamped)
             val hwBrightness = if (saved.coverSyncStyle == CoverSyncStyle.FIJO) clamped else 100
-            bleManager.sendControlPacketsAll { profile ->
-                LedProtocol.buildBrightnessPackets(profile, hwBrightness)
+            if (saved.powerOn && hwBrightness != lastSentHwBrightness) {
+                lastSentHwBrightness = hwBrightness
+                bleManager.sendControlPacketsAll { profile ->
+                    LedProtocol.buildBrightnessPackets(profile, hwBrightness)
+                }
+                delay(75L)
             }
             if (saved.powerOn && saved.coverSyncStyle == CoverSyncStyle.FIJO) {
-                delay(75L)
                 val color = if (saved.syncEnabled) _playback.value.liveLedArgb else saved.manualColorArgb
+                _playback.update { it.copy(liveLedArgb = color, liveBrightnessPercent = clamped) }
                 sendColorWithPrefs(color, saved)
             }
         }
@@ -1125,18 +1146,26 @@ class SyncEngine(
             val saved = _prefs.value.copy(coverSyncStyle = style)
             if (saved.powerOn) {
                 val hwBrightness = if (style == CoverSyncStyle.FIJO) saved.brightness else 100
-                bleManager.sendControlPacketsAll { profile ->
-                    LedProtocol.buildBrightnessPackets(profile, hwBrightness)
-                }
-                if (!saved.syncEnabled && style == CoverSyncStyle.FIJO) {
+                if (hwBrightness != lastSentHwBrightness) {
+                    lastSentHwBrightness = hwBrightness
+                    bleManager.sendControlPacketsAll { profile ->
+                        LedProtocol.buildBrightnessPackets(profile, hwBrightness)
+                    }
                     delay(75L)
+                }
+                if (style == CoverSyncStyle.FIJO) {
+                    val color = if (saved.syncEnabled) {
+                        _playback.value.palette.colorForSlot(_playback.value.activePaletteSlot)
+                    } else {
+                        saved.manualColorArgb
+                    }
                     _playback.update {
                         it.copy(
-                            liveLedArgb = saved.manualColorArgb,
+                            liveLedArgb = color,
                             liveBrightnessPercent = saved.brightness,
                         )
                     }
-                    sendColorWithPrefs(saved.manualColorArgb, saved)
+                    sendColorWithPrefs(color, saved)
                 }
             }
         }
