@@ -3,7 +3,9 @@ package com.example.spotify
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import java.io.InputStream
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -59,7 +61,7 @@ object AlbumPaletteExtractor {
         NeonAnchor(120f, 0xFF00FF00.toInt()),   // Verde Neón puro (cero fuga azul/roja)
         NeonAnchor(165f, 0xFF00FFA0.toInt()),   // Turquesa Neón
         NeonAnchor(190f, 0xFF00E1FF.toInt()),   // Cian Neón
-        NeonAnchor(232f, 0xFF0030FF.toInt()),   // Azul Eléctrico
+        NeonAnchor(232f, 0xFF001EFF.toInt()),   // Azul Eléctrico puro (sin tinte verde/cian en tiras)
         NeonAnchor(275f, 0xFF8C00FF.toInt()),   // Violeta Neón
         NeonAnchor(325f, 0xFFFF006E.toInt()),   // Magenta / Fucsia Neón
     )
@@ -465,6 +467,53 @@ object AlbumPaletteExtractor {
         val s = (hsvA[1] + (hsvB[1] - hsvA[1]) * t).coerceIn(0f, 1f)
         val v = (hsvA[2] + (hsvB[2] - hsvA[2]) * t).coerceIn(0f, 1f)
         return hsvToRgb(h, s, v)
+    }
+
+    /**
+     * Clean perceptual transition tailored for vivid RGB car LEDs:
+     * - Close hues (<= 98°, e.g. Red <-> Orange, Cyan <-> Blue, Blue <-> Violet) glide smoothly in HSV.
+     * - Opposite / wide hues (> 98°, e.g. Blue <-> Red, Green <-> Magenta) perform a velvet
+     *   dip crossfade (keeping exact endpoint hues & high saturation) so washed-out whites,
+     *   muddy yellows, or unrelated intermediate colors never intrude in the middle.
+     */
+    fun lerpNeonClean(startArgb: Int, endArgb: Int, fraction: Float): Int {
+        val t = fraction.coerceIn(0f, 1f)
+        if (t <= 0f) return startArgb
+        if (t >= 1f) return endArgb
+        if (startArgb == endArgb) return startArgb
+
+        val hsvA = FloatArray(3)
+        val hsvB = FloatArray(3)
+        rgbToHsv((startArgb shr 16) and 0xFF, (startArgb shr 8) and 0xFF, startArgb and 0xFF, hsvA)
+        rgbToHsv((endArgb shr 16) and 0xFF, (endArgb shr 8) and 0xFF, endArgb and 0xFF, hsvB)
+
+        if (hsvA[1] < 0.16f || hsvB[1] < 0.16f || hsvA[2] < 0.08f || hsvB[2] < 0.08f) {
+            return lerpRgb(startArgb, endArgb, t)
+        }
+
+        val hueDist = hueDistanceDegrees(hsvA[0], hsvB[0])
+        if (hueDist <= 98f) {
+            var deltaH = hsvB[0] - hsvA[0]
+            if (deltaH > 180f) deltaH -= 360f
+            if (deltaH < -180f) deltaH += 360f
+            val h = ((hsvA[0] + deltaH * t) % 360f + 360f) % 360f
+            val s = (hsvA[1] + (hsvB[1] - hsvA[1]) * t).coerceIn(0f, 1f)
+            val v = (hsvA[2] + (hsvB[2] - hsvA[2]) * t).coerceIn(0f, 1f)
+            return hsvToRgb(h, s, v)
+        }
+
+        val minDipFraction = 0.16f
+        return if (t < 0.5f) {
+            val u = (t * 2f).coerceIn(0f, 1f)
+            val curve = ((1.0 + cos(u * PI)) * 0.5).toFloat()
+            val v = hsvA[2] * (minDipFraction + (1f - minDipFraction) * curve)
+            hsvToRgb(hsvA[0], hsvA[1], v)
+        } else {
+            val u = ((t - 0.5f) * 2f).coerceIn(0f, 1f)
+            val curve = ((1.0 - cos(u * PI)) * 0.5).toFloat()
+            val v = hsvB[2] * (minDipFraction + (1f - minDipFraction) * curve)
+            hsvToRgb(hsvB[0], hsvB[1], v)
+        }
     }
 
     fun rgbToHsv(r: Int, g: Int, b: Int, out: FloatArray) {

@@ -1,10 +1,13 @@
 package com.example.service
 
+import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothHeadset
+import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import com.example.SymphonyApp
 import com.example.core.DiagnosticLogger
 
@@ -30,7 +33,11 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
             "autochips.intent.action.QB_POWERON",
             Intent.ACTION_MY_PACKAGE_REPLACED,
             "com.ts.main.action.ACC_ON",
+            "com.ts.MainUI.ACTION_ACC_ON",
+            "com.ts.MainUI.START",
+            "com.ts.main.action.POWER_ON",
             "com.ts.can.ACC_ON",
+            "com.ts.canbus.ACC_ON",
             "com.ts.car.ACC_ON",
             "com.ts.MainUI.ACC_ON",
             "android.intent.action.ACC_ON",
@@ -49,12 +56,15 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
             }
 
             "com.ts.main.action.ACC_OFF",
+            "com.ts.MainUI.ACTION_ACC_OFF",
             "com.ts.can.ACC_OFF",
+            "com.ts.canbus.ACC_OFF",
             "com.ts.car.ACC_OFF",
             "android.intent.action.ACC_OFF",
             "com.fyt.boot.ACCOFF",
             "com.qf.action.ACC_OFF",
-            "com.syu.ms.ACC_OFF" -> {
+            "com.syu.ms.ACC_OFF",
+            "com.xyauto.broadcast.ACC_OFF" -> {
                 engine.onCarAccOff()
             }
 
@@ -68,14 +78,30 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
                 )
             }
 
-            android.bluetooth.BluetoothDevice.ACTION_ACL_CONNECTED -> {
+            BluetoothDevice.ACTION_ACL_CONNECTED -> {
                 startSyncServiceSynchronously(context)
                 val pending = goAsync()
                 engine.onScreenOrUserWake(
                     reason = action,
-                    requireExplicitSleep = true,
+                    requireExplicitSleep = false,
                     onComplete = { pending.finish() },
                 )
+            }
+
+            BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
+            BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> {
+                val connState = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
+                if (connState == BluetoothProfile.STATE_CONNECTED ||
+                    connState == BluetoothProfile.STATE_CONNECTING
+                ) {
+                    startSyncServiceSynchronously(context)
+                    val pending = goAsync()
+                    engine.onScreenOrUserWake(
+                        reason = action,
+                        requireExplicitSleep = false,
+                        onComplete = { pending.finish() },
+                    )
+                }
             }
 
             BluetoothAdapter.ACTION_STATE_CHANGED -> {
@@ -104,13 +130,8 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
     }
 
     private fun startSyncServiceSynchronously(context: Context) {
-        val app = context.applicationContext as? SymphonyApp
-        val prefs = app?.syncEngine?.prefs?.value
-        val shouldStartNow = prefs == null ||
-            prefs.savedBleDevices.isNotEmpty() ||
-            prefs.isSpotifyLoggedIn
-        if (shouldStartNow) {
-            SymphonySyncService.requestStart(context)
-        }
+        // Always request foreground service synchronously inside onReceive before DataStore finishes
+        // async load; SymphonySyncService safely handles self-stop if the user has no saved devices.
+        SymphonySyncService.requestStart(context)
     }
 }

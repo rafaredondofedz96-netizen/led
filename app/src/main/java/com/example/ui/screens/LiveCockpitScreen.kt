@@ -109,8 +109,9 @@ fun LiveCockpitScreen(
     onClearDiagnosticLogs: () -> Unit,
     onNavigateTab: (AppTab) -> Unit,
 ) {
+    val liveAccentColor = Color(state.playback.liveLedArgb)
     val liveColor by animateColorAsState(
-        targetValue = Color(state.playback.liveLedArgb),
+        targetValue = liveAccentColor,
         animationSpec = tween(160),
         label = "live_led_color",
     )
@@ -145,7 +146,7 @@ fun LiveCockpitScreen(
             )
             ControlConsoleColumn(
                 state = state,
-                liveColor = liveColor,
+                liveColor = liveAccentColor,
                 onTogglePower = onTogglePower,
                 onToggleSync = onToggleSync,
                 onSelectSyncStyle = onSelectSyncStyle,
@@ -183,7 +184,7 @@ fun LiveCockpitScreen(
             )
             ControlConsoleColumn(
                 state = state,
-                liveColor = liveColor,
+                liveColor = liveAccentColor,
                 onTogglePower = onTogglePower,
                 onToggleSync = onToggleSync,
                 onSelectSyncStyle = onSelectSyncStyle,

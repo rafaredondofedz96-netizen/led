@@ -26,6 +26,7 @@ object DiagnosticLogger {
     private var totalErrorCount: Int = 0
     private var totalGattDisconnects: Int = 0
     private var totalBootTriggers: Int = 0
+    private var lastStatsEmitWallMs: Long = 0L
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
@@ -35,6 +36,7 @@ object DiagnosticLogger {
     fun log(category: String, message: String, isError: Boolean = false) {
         val nowMs = System.currentTimeMillis()
         val line: String
+        val shouldEmitStats: Boolean
         val snapshotStats: DiagnosticStats
         synchronized(lock) {
             val delta = if (lastEventWallMs == 0L) 0L else (nowMs - lastEventWallMs).coerceAtLeast(0L)
@@ -53,6 +55,11 @@ object DiagnosticLogger {
             }
             if (isError) totalErrorCount++
 
+            shouldEmitStats = isError || category != "TX" || (nowMs - lastStatsEmitWallMs) >= 420L
+            if (shouldEmitStats) {
+                lastStatsEmitWallMs = nowMs
+            }
+
             snapshotStats = DiagnosticStats(
                 eventCount = entries.size,
                 txCount = totalTxCount,
@@ -60,7 +67,9 @@ object DiagnosticLogger {
                 lastLine = line,
             )
         }
-        _stats.value = snapshotStats
+        if (shouldEmitStats) {
+            _stats.value = snapshotStats
+        }
     }
 
     fun logTx(
@@ -93,6 +102,7 @@ object DiagnosticLogger {
         synchronized(lock) {
             entries.clear()
             lastEventWallMs = 0L
+            lastStatsEmitWallMs = 0L
             totalTxCount = 0
             totalErrorCount = 0
             totalGattDisconnects = 0

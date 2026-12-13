@@ -453,4 +453,54 @@ class ExampleUnitTest {
         assertEquals(0f, p0, 0.02f)
         assertTrue("Half-time beat midpoint ($pMid) should hit ~0.5 trough smoothly", pMid in 0.45f..0.55f)
     }
+
+    @Test
+    fun `lerpNeonClean prevents alien muddy colors on opposite hues while gliding smoothly on close hues`() {
+        val red = 0xFFFF000C.toInt()
+        val blue = 0xFF001EFF.toInt()
+        val earlyFade = AlbumPaletteExtractor.lerpNeonClean(blue, red, 0.25f)
+        assertTrue("First half should remain pure blue without red/green mud", (earlyFade and 0xFF) > 100 && ((earlyFade shr 8) and 0xFF) < 25)
+        val lateFade = AlbumPaletteExtractor.lerpNeonClean(blue, red, 0.75f)
+        assertTrue("Second half should bloom pure red without alien hues", ((lateFade shr 16) and 0xFF) > 100 && ((lateFade shr 8) and 0xFF) < 10)
+
+        val green = 0xFF00FF00.toInt()
+        val magenta = 0xFFFF006E.toInt()
+        val midDip = AlbumPaletteExtractor.lerpNeonClean(green, magenta, 0.48f)
+        assertTrue("Opposite midpoint should never produce bright washed yellow/white", ((midDip shr 16) and 0xFF) < 60)
+
+        val orange = 0xFFFF6200.toInt()
+        val roMid = AlbumPaletteExtractor.lerpNeonClean(red, orange, 0.5f)
+        assertEquals(255, (roMid shr 16) and 0xFF)
+        assertTrue("Close red->orange should stay pure neon amber without blue bleed", (roMid and 0xFF) <= 8)
+    }
+
+    @Test
+    fun `blue strip balance trims green overdrive on 7B strips while preserving cyan`() {
+        val electricBlue = 0xFF0030FF.toInt()
+        val bluePackets = LedProtocol.buildColorPackets(
+            profile = ProtocolProfile.LEDCAR_01,
+            stripArgb = electricBlue,
+            footwellArgb = electricBlue,
+            brightnessPercent = 100,
+            colorOrder = ColorOrder.RGB,
+            pureLedCalibration = true,
+            stripBalancePercent = 65,
+        )
+        val strip7BGreen = bluePackets[0][4].toInt() and 0xFF
+        val footwell7EGreen = bluePackets[1][5].toInt() and 0xFF
+        assertTrue("7B blue should trim stray green ($strip7BGreen <= $footwell7EGreen)", strip7BGreen < footwell7EGreen)
+        assertEquals(255, bluePackets[0][5].toInt() and 0xFF)
+
+        val cyan = 0xFF00E1FF.toInt()
+        val cyanPackets = LedProtocol.buildColorPackets(
+            profile = ProtocolProfile.LEDCAR_01,
+            stripArgb = cyan,
+            footwellArgb = cyan,
+            brightnessPercent = 100,
+            colorOrder = ColorOrder.RGB,
+            pureLedCalibration = true,
+            stripBalancePercent = 65,
+        )
+        assertEquals("Cyan green channel should match between 7B and 7E", cyanPackets[0][4], cyanPackets[1][5])
+    }
 }

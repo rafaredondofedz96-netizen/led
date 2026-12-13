@@ -90,12 +90,20 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                 <action android:name="android.bluetooth.adapter.action.STATE_CHANGED" />
                 <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
+                <action android:name="android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED" />
+                <action android:name="android.bluetooth.headset.profile.action.CONNECTION_STATE_CHANGED" />
                 <action android:name="android.intent.action.USER_PRESENT" />
                 <action android:name="android.intent.action.ACTION_POWER_CONNECTED" />
                 <action android:name="com.ts.main.action.ACC_ON" />
                 <action android:name="com.ts.main.action.ACC_OFF" />
+                <action android:name="com.ts.MainUI.ACTION_ACC_ON" />
+                <action android:name="com.ts.MainUI.ACTION_ACC_OFF" />
+                <action android:name="com.ts.MainUI.START" />
+                <action android:name="com.ts.main.action.POWER_ON" />
                 <action android:name="com.ts.can.ACC_ON" />
                 <action android:name="com.ts.can.ACC_OFF" />
+                <action android:name="com.ts.canbus.ACC_ON" />
+                <action android:name="com.ts.canbus.ACC_OFF" />
                 <action android:name="com.ts.car.ACC_ON" />
                 <action android:name="com.ts.car.ACC_OFF" />
                 <action android:name="com.ts.MainUI.ACC_ON" />
@@ -108,6 +116,7 @@
                 <action android:name="com.syu.ms.ACC_ON" />
                 <action android:name="com.syu.ms.ACC_OFF" />
                 <action android:name="com.xyauto.broadcast.ACC_ON" />
+                <action android:name="com.xyauto.broadcast.ACC_OFF" />
                 <action android:name="com.tw.acc.on" />
                 <action android:name="autochips.intent.action.QB_POWERON" />
             </intent-filter>

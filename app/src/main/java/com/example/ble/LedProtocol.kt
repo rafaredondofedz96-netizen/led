@@ -141,21 +141,32 @@ object LedProtocol {
             }
         }
 
-        // Only trim residual blue bleed (anti-pink) on genuinely saturated RED/CRIMSON hues.
-        // Green channel is left untouched so Red <-> Orange transitions stay silky-smooth and
-        // identical between 0x7B addressable strips and 0x7E door footwells.
-        if (isAddressableStrip && stripBalancePercent > 0 && r > 0) {
+        // Trim residual cross-diode bleed on addressable 0x7B strips so both Reds (anti-pink)
+        // and Deep Blues (anti-cyan/greenish wash) match 0x7E door footwells accurately,
+        // while keeping Cyan, Green, Orange, and White identical across zones.
+        if (isAddressableStrip && stripBalancePercent > 0) {
             val maxC = maxOf(r, g, b)
             val minC = minOf(r, g, b)
-            val isRedDominantHue = r == maxC &&
+            val bal = (stripBalancePercent.coerceIn(0, 100)) / 100f
+
+            val isRedDominantHue = r > 0 && r == maxC &&
                 (maxC - minC) >= (maxC * 0.38f).roundToInt() &&
                 r >= (g * 1.45f).roundToInt() &&
                 r >= (b * 1.45f).roundToInt()
             if (isRedDominantHue) {
-                val bal = (stripBalancePercent.coerceIn(0, 100)) / 100f
                 val bAtten = (1f - (bal * 0.78f)).coerceIn(0.15f, 1f)
                 b = (b * bAtten).roundToInt().coerceIn(0, 255)
                 if (b < (r * 0.14f * bal).roundToInt()) b = 0
+            } else {
+                val isBlueDominantHue = b > 0 && b == maxC &&
+                    (maxC - minC) >= (maxC * 0.38f).roundToInt() &&
+                    b >= (r * 1.45f).roundToInt() &&
+                    b >= (g * 1.45f).roundToInt()
+                if (isBlueDominantHue) {
+                    val gAtten = (1f - (bal * 0.72f)).coerceIn(0.18f, 1f)
+                    g = (g * gAtten).roundToInt().coerceIn(0, 255)
+                    if (g < (b * 0.14f * bal).roundToInt()) g = 0
+                }
             }
         }
 

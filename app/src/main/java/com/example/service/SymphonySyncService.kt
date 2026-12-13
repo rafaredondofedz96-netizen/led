@@ -76,7 +76,7 @@ class SymphonySyncService : Service() {
         }
     }
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var observerJob: Job? = null
     private var wakeMonitorJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -206,8 +206,10 @@ class SymphonySyncService : Service() {
     private fun startCarWakeMonitor(app: SymphonyApp): Job = serviceScope.launch {
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         var lastTickWallMs = System.currentTimeMillis()
+        var lastHeartbeatSaveMs = 0L
         var nonInteractiveSinceWallMs = 0L
         var sleepArmed = false
+        app.syncEngine.recordServiceAliveHeartbeat()
 
         while (isActive) {
             delay(1500L)
@@ -217,10 +219,12 @@ class SymphonySyncService : Service() {
 
             val interactive = pm?.isInteractive != false
 
-            // 1) CPU froze in Suspend-to-RAM (ACC OFF) for >= 15s and just resumed
-            if (gapMs >= 15_000L) {
+            // 1) CPU froze in Suspend-to-RAM (ACC OFF) for >= 12s and just resumed
+            if (gapMs >= 12_000L) {
                 nonInteractiveSinceWallMs = 0L
                 sleepArmed = false
+                app.syncEngine.recordServiceAliveHeartbeat()
+                lastHeartbeatSaveMs = nowWall
                 if (interactive) {
                     app.syncEngine.onCarWakeFromServiceMonitor(
                         reason = "suspend_resume_${gapMs / 1000}s",
@@ -233,11 +237,16 @@ class SymphonySyncService : Service() {
                 continue
             }
 
-            // 2) Display turned off (e.g. parked/ACC off) for >= 15s, then turned back on
+            if (nowWall - lastHeartbeatSaveMs >= 4500L) {
+                lastHeartbeatSaveMs = nowWall
+                app.syncEngine.recordServiceAliveHeartbeat()
+            }
+
+            // 2) Display turned off (e.g. parked/ACC off) for >= 12s, then turned back on
             if (!interactive) {
                 if (nonInteractiveSinceWallMs == 0L) {
                     nonInteractiveSinceWallMs = nowWall
-                } else if (!sleepArmed && (nowWall - nonInteractiveSinceWallMs) >= 15_000L) {
+                } else if (!sleepArmed && (nowWall - nonInteractiveSinceWallMs) >= 12_000L) {
                     sleepArmed = true
                     app.syncEngine.markCarEnteredSleep()
                 }
