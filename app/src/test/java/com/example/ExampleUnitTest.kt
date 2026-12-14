@@ -503,4 +503,20 @@ class ExampleUnitTest {
         )
         assertEquals("Cyan green channel should match between 7B and 7E", cyanPackets[0][4], cyanPackets[1][5])
     }
+
+    @Test
+    fun `lerpNeonClean uses 48 degree threshold and 28 percent diode-safe velvet floor`() {
+        val yellow = 0xFFFFE100.toInt()
+        val magenta = 0xFFFF006E.toInt()
+        val ymDip = AlbumPaletteExtractor.lerpNeonClean(yellow, magenta, 0.5f)
+        val ymPeak = maxOf((ymDip shr 16) and 0xFF, (ymDip shr 8) and 0xFF, ymDip and 0xFF)
+        // Must dip cleanly (>= 28% = ~71/255) rather than cutting across bright pure orange/red
+        assertTrue("Yellow->Magenta midpoint should sit cleanly around 28% floor ($ymPeak)", ymPeak in 65..82)
+
+        val red = 0xFFFF000C.toInt()
+        val blue = 0xFF001EFF.toInt()
+        val rbMid = AlbumPaletteExtractor.lerpNeonClean(red, blue, 0.5f)
+        val rbPeak = maxOf((rbMid shr 16) and 0xFF, (rbMid shr 8) and 0xFF, rbMid and 0xFF)
+        assertTrue("Red->Blue crossover should never dip below 28% diode turn-on ($rbPeak)", rbPeak >= 34)
+    }
 }

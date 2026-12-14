@@ -693,7 +693,7 @@ private fun ControlConsoleColumn(
                     }
                 }
                 Text(
-                    text = state.prefs.coverSyncStyle.description,
+                    text = "${state.prefs.coverSyncStyle.description}. Efecto fijado para todas las canciones y al encender la radio.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                 )

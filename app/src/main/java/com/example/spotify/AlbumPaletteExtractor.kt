@@ -492,7 +492,7 @@ object AlbumPaletteExtractor {
         }
 
         val hueDist = hueDistanceDegrees(hsvA[0], hsvB[0])
-        if (hueDist <= 98f) {
+        if (hueDist <= 48f) {
             var deltaH = hsvB[0] - hsvA[0]
             if (deltaH > 180f) deltaH -= 360f
             if (deltaH < -180f) deltaH += 360f
@@ -502,18 +502,25 @@ object AlbumPaletteExtractor {
             return hsvToRgb(h, s, v)
         }
 
-        val minDipFraction = 0.16f
-        return if (t < 0.5f) {
-            val u = (t * 2f).coerceIn(0f, 1f)
+        // Distant / opposite hues (> 48 deg): velvet breath down to 28% (safely above RGB LED
+        // diode forward-voltage cutoff) and smooth subtle crossover at 0.44..0.56.
+        val minDipFraction = 0.28f
+        if (t <= 0.44f) {
+            val u = (t / 0.44f).coerceIn(0f, 1f)
             val curve = ((1.0 + cos(u * PI)) * 0.5).toFloat()
             val v = hsvA[2] * (minDipFraction + (1f - minDipFraction) * curve)
-            hsvToRgb(hsvA[0], hsvA[1], v)
-        } else {
-            val u = ((t - 0.5f) * 2f).coerceIn(0f, 1f)
+            return hsvToRgb(hsvA[0], hsvA[1], v)
+        }
+        if (t >= 0.56f) {
+            val u = ((t - 0.56f) / 0.44f).coerceIn(0f, 1f)
             val curve = ((1.0 - cos(u * PI)) * 0.5).toFloat()
             val v = hsvB[2] * (minDipFraction + (1f - minDipFraction) * curve)
-            hsvToRgb(hsvB[0], hsvB[1], v)
+            return hsvToRgb(hsvB[0], hsvB[1], v)
         }
+        val crossU = ((t - 0.44f) / 0.12f).coerceIn(0f, 1f)
+        val lowA = hsvToRgb(hsvA[0], hsvA[1], hsvA[2] * minDipFraction)
+        val lowB = hsvToRgb(hsvB[0], hsvB[1], hsvB[2] * minDipFraction)
+        return lerpRgb(lowA, lowB, crossU)
     }
 
     fun rgbToHsv(r: Int, g: Int, b: Int, out: FloatArray) {

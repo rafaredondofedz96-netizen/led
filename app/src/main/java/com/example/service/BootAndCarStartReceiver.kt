@@ -31,15 +31,20 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
             "android.intent.action.QUICKBOOT_POWERON",
             "com.htc.intent.action.QUICKBOOT_POWERON",
             "autochips.intent.action.QB_POWERON",
+            "com.autochips.action.QB_POWERON",
             Intent.ACTION_MY_PACKAGE_REPLACED,
             "com.ts.main.action.ACC_ON",
             "com.ts.MainUI.ACTION_ACC_ON",
             "com.ts.MainUI.START",
             "com.ts.main.action.POWER_ON",
+            "com.ts.MainUI.POWER_ON",
+            "com.ts.main.action.WAKEUP",
             "com.ts.can.ACC_ON",
             "com.ts.canbus.ACC_ON",
             "com.ts.car.ACC_ON",
             "com.ts.MainUI.ACC_ON",
+            "com.ts.action.ACC_ON",
+            "com.topway.action.ACC_ON",
             "android.intent.action.ACC_ON",
             "com.fyt.boot.ACCON",
             "com.qf.action.ACC_ON",
@@ -47,6 +52,7 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
             "com.xyauto.broadcast.ACC_ON",
             "com.tw.acc.on" -> {
                 startSyncServiceSynchronously(context)
+                engine.launchFromBroadcastSynchronously(action)
                 val pending = goAsync()
                 engine.onCarStartedEvent(
                     triggerOpenUi = true,
@@ -60,6 +66,8 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
             "com.ts.can.ACC_OFF",
             "com.ts.canbus.ACC_OFF",
             "com.ts.car.ACC_OFF",
+            "com.ts.action.ACC_OFF",
+            "com.topway.action.ACC_OFF",
             "android.intent.action.ACC_OFF",
             "com.fyt.boot.ACCOFF",
             "com.qf.action.ACC_OFF",
@@ -70,6 +78,7 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
 
             Intent.ACTION_POWER_CONNECTED -> {
                 startSyncServiceSynchronously(context)
+                engine.launchFromBroadcastSynchronously(action)
                 val pending = goAsync()
                 engine.onScreenOrUserWake(
                     reason = action,
@@ -80,6 +89,7 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
 
             BluetoothDevice.ACTION_ACL_CONNECTED -> {
                 startSyncServiceSynchronously(context)
+                engine.launchFromBroadcastSynchronously(action)
                 val pending = goAsync()
                 engine.onScreenOrUserWake(
                     reason = action,
@@ -95,6 +105,7 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
                     connState == BluetoothProfile.STATE_CONNECTING
                 ) {
                     startSyncServiceSynchronously(context)
+                    engine.launchFromBroadcastSynchronously(action)
                     val pending = goAsync()
                     engine.onScreenOrUserWake(
                         reason = action,
@@ -108,13 +119,16 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
                 val btState = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
                 if (btState == BluetoothAdapter.STATE_ON) {
                     startSyncServiceSynchronously(context)
+                    engine.launchFromBroadcastSynchronously("bluetooth_on")
                 }
                 engine.onBluetoothAdapterStateChanged(btState)
             }
 
             Intent.ACTION_SCREEN_ON,
-            Intent.ACTION_USER_PRESENT -> {
+            Intent.ACTION_USER_PRESENT,
+            "android.intent.action.DREAMING_STOPPED" -> {
                 startSyncServiceSynchronously(context)
+                engine.launchFromBroadcastSynchronously(action)
                 val pending = goAsync()
                 engine.onScreenOrUserWake(
                     reason = action,

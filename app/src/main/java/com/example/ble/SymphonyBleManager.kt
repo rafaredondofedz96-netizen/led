@@ -739,10 +739,10 @@ class SymphonyBleManager(private val context: Context) {
         dispatchJob = scope.launch {
             while (isActive) {
                 val stable = ultraStableLongStrips
-                val ctrlGapMs = if (stable) 95L else 65L
-                val interControllerGapMs = if (stable) 18L else 12L
-                val sameNodePhaseMinMs = if (stable) 110L else 75L
-                val postBatchCooldownMs = if (stable) 95L else 65L
+                val ctrlGapMs = if (stable) 115L else 70L
+                val interControllerGapMs = if (stable) 22L else 14L
+                val sameNodePhaseMinMs = if (stable) 130L else 85L
+                val postBatchCooldownMs = if (stable) 140L else 80L
 
                 val ctrl = controlChannel.tryReceive().getOrNull()
                 if (ctrl != null) {
@@ -913,6 +913,59 @@ class SymphonyBleManager(private val context: Context) {
         liveSignalChannel.trySend(Unit)
     }
 
+    /**
+     * Queues power + brightness + initial color restoration strictly for specific newly connected
+     * controller addresses without interrupting already-playing sibling controllers.
+     */
+    fun sendRestoreSequenceForAddresses(
+        addresses: Set<String>,
+        powerOn: Boolean,
+        hwBrightness: Int,
+        argb: Int,
+        brightnessPercent: Int,
+        defaultColorOrder: ColorOrder,
+        pureLedCalibration: Boolean,
+        stripBalancePercent: Int,
+    ) {
+        lastPowerOn = powerOn
+        val targets = nodes.values
+            .filter { it.status == BleConnectionStatus.CONNECTED && it.address in addresses }
+            .sortedBy { it.address }
+        if (targets.isEmpty()) return
+
+        DiagnosticLogger.log("BLE", "Restaurando ${targets.size} controlador(es) nuevo(s) power=$powerOn br=$hwBrightness")
+        targets.forEach { node ->
+            val profile = effectiveProfileFor(node)
+            val order = effectiveColorOrderFor(node, defaultColorOrder)
+            node.lastSentPackets = null
+            node.lastFootwellKeepaliveMs = 0L
+
+            LedProtocol.buildPowerPackets(profile, powerOn).forEach { pkt ->
+                controlChannel.trySend(node.address to pkt)
+            }
+            if (powerOn) {
+                LedProtocol.buildBrightnessPackets(profile, hwBrightness).forEach { pkt ->
+                    controlChannel.trySend(node.address to pkt)
+                }
+                val colorPkts = LedProtocol.buildColorPackets(
+                    profile = profile,
+                    stripArgb = argb,
+                    footwellArgb = argb,
+                    brightnessPercent = brightnessPercent,
+                    colorOrder = order,
+                    pureLedCalibration = pureLedCalibration,
+                    stripBalancePercent = stripBalancePercent,
+                )
+                colorPkts.forEach { pkt -> controlChannel.trySend(node.address to pkt) }
+                // Send 0x7E door-footwell frame a second time cleanly so late-waking RF door boxes catch it
+                val footwellPkt = colorPkts.lastOrNull()
+                if (footwellPkt != null && footwellPkt.isNotEmpty() && footwellPkt[0] == 0x7E.toByte()) {
+                    controlChannel.trySend(node.address to footwellPkt)
+                }
+            }
+        }
+    }
+
     fun sendPowerAll(on: Boolean) {
         lastPowerOn = on
         DiagnosticLogger.log("BLE", "sendPowerAll(on=$on)")
@@ -1020,7 +1073,7 @@ class SymphonyBleManager(private val context: Context) {
 
         val primaryOk = writeToSingleCharacteristic(node, primaryChar, bytes, note)
         if (secondaryChar != null && secondaryChar !== primaryChar) {
-            delay(18L)
+            delay(65L)
             writeToSingleCharacteristic(node, secondaryChar, bytes, "$note-ALT")
         }
         return primaryOk
@@ -1067,7 +1120,7 @@ class SymphonyBleManager(private val context: Context) {
 
             val hex = LedProtocol.toHexString(bytes)
             if (queued) {
-                val timeoutMs = if (writeType == BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) 140L else 65L
+                val timeoutMs = if (writeType == BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) 160L else 85L
                 val cbResult = withTimeoutOrNull(timeoutMs) { deferred.await() }
                 val doneAt = SystemClock.elapsedRealtime()
                 node.pendingWrite = null
@@ -1099,6 +1152,10 @@ class SymphonyBleManager(private val context: Context) {
                             lastWriteLatencyMs = elapsed,
                         )
                     }
+                }
+                if (cbResult == null || !ok) {
+                    // Back off briefly if stack missed write callback so dual BLE RX buffers recover
+                    delay(35L)
                 }
                 return ok
             } else {

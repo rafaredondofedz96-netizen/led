@@ -82,7 +82,7 @@
             android:name=".service.BootAndCarStartReceiver"
             android:enabled="true"
             android:exported="true">
-            <intent-filter>
+            <intent-filter android:priority="999">
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
@@ -93,6 +93,7 @@
                 <action android:name="android.bluetooth.a2dp.profile.action.CONNECTION_STATE_CHANGED" />
                 <action android:name="android.bluetooth.headset.profile.action.CONNECTION_STATE_CHANGED" />
                 <action android:name="android.intent.action.USER_PRESENT" />
+                <action android:name="android.intent.action.DREAMING_STOPPED" />
                 <action android:name="android.intent.action.ACTION_POWER_CONNECTED" />
                 <action android:name="com.ts.main.action.ACC_ON" />
                 <action android:name="com.ts.main.action.ACC_OFF" />
@@ -100,6 +101,8 @@
                 <action android:name="com.ts.MainUI.ACTION_ACC_OFF" />
                 <action android:name="com.ts.MainUI.START" />
                 <action android:name="com.ts.main.action.POWER_ON" />
+                <action android:name="com.ts.MainUI.POWER_ON" />
+                <action android:name="com.ts.main.action.WAKEUP" />
                 <action android:name="com.ts.can.ACC_ON" />
                 <action android:name="com.ts.can.ACC_OFF" />
                 <action android:name="com.ts.canbus.ACC_ON" />
@@ -107,6 +110,10 @@
                 <action android:name="com.ts.car.ACC_ON" />
                 <action android:name="com.ts.car.ACC_OFF" />
                 <action android:name="com.ts.MainUI.ACC_ON" />
+                <action android:name="com.ts.action.ACC_ON" />
+                <action android:name="com.ts.action.ACC_OFF" />
+                <action android:name="com.topway.action.ACC_ON" />
+                <action android:name="com.topway.action.ACC_OFF" />
                 <action android:name="android.intent.action.ACC_ON" />
                 <action android:name="android.intent.action.ACC_OFF" />
                 <action android:name="com.fyt.boot.ACCON" />
@@ -119,6 +126,7 @@
                 <action android:name="com.xyauto.broadcast.ACC_OFF" />
                 <action android:name="com.tw.acc.on" />
                 <action android:name="autochips.intent.action.QB_POWERON" />
+                <action android:name="com.autochips.action.QB_POWERON" />
             </intent-filter>
         </receiver>
     </application>

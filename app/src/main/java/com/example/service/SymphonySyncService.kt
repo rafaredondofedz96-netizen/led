@@ -219,8 +219,8 @@ class SymphonySyncService : Service() {
 
             val interactive = pm?.isInteractive != false
 
-            // 1) CPU froze in Suspend-to-RAM (ACC OFF) for >= 12s and just resumed
-            if (gapMs >= 12_000L) {
+            // 1) CPU froze in Suspend-to-RAM (ACC OFF) for >= 5s and just resumed
+            if (gapMs >= 5_000L) {
                 nonInteractiveSinceWallMs = 0L
                 sleepArmed = false
                 app.syncEngine.recordServiceAliveHeartbeat()
@@ -237,16 +237,16 @@ class SymphonySyncService : Service() {
                 continue
             }
 
-            if (nowWall - lastHeartbeatSaveMs >= 4500L) {
+            if (nowWall - lastHeartbeatSaveMs >= 4_000L) {
                 lastHeartbeatSaveMs = nowWall
                 app.syncEngine.recordServiceAliveHeartbeat()
             }
 
-            // 2) Display turned off (e.g. parked/ACC off) for >= 12s, then turned back on
+            // 2) Display turned off (e.g. parked/ACC off) for >= 5s, then turned back on
             if (!interactive) {
                 if (nonInteractiveSinceWallMs == 0L) {
                     nonInteractiveSinceWallMs = nowWall
-                } else if (!sleepArmed && (nowWall - nonInteractiveSinceWallMs) >= 12_000L) {
+                } else if (!sleepArmed && (nowWall - nonInteractiveSinceWallMs) >= 5_000L) {
                     sleepArmed = true
                     app.syncEngine.markCarEnteredSleep()
                 }
