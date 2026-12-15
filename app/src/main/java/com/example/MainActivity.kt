@@ -69,6 +69,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -218,6 +219,10 @@ private fun SymphonyCockpitShell(
         Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
             pm?.isIgnoringBatteryOptimizations(context.packageName) == true
     }
+    val hasNotificationListener = remember(resumeTick) {
+        NotificationManagerCompat.getEnabledListenerPackages(context)
+            .contains(context.packageName)
+    }
 
     val requestOverlayPermission = {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -242,6 +247,13 @@ private fun SymphonyCockpitShell(
                 }
             }
         }
+    }
+
+    val requestNotificationListener = {
+        runCatching {
+            context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        }
+        Unit
     }
 
     // Navigate back from secondary tabs to Live Cockpit first
@@ -445,12 +457,14 @@ private fun SymphonyCockpitShell(
                         viewModel = viewModel,
                         hasOverlayPermission = hasOverlayPermission,
                         isIgnoringBatteryOpt = isIgnoringBatteryOpt,
+                        hasNotificationListener = hasNotificationListener,
                         onNavigateTab = { selectedTab = it },
                         onRequestScan = requestBleScanWithPermissions,
                         onConnectDevice = connectBleWithPermissions,
                         onEnableBluetoothNow = ensureBluetoothOn,
                         onRequestOverlayPermission = requestOverlayPermission,
                         onRequestBatteryExemption = requestBatteryExemption,
+                        onRequestNotificationListener = requestNotificationListener,
                     )
                 }
             }
@@ -495,12 +509,14 @@ private fun SymphonyCockpitShell(
                         viewModel = viewModel,
                         hasOverlayPermission = hasOverlayPermission,
                         isIgnoringBatteryOpt = isIgnoringBatteryOpt,
+                        hasNotificationListener = hasNotificationListener,
                         onNavigateTab = { selectedTab = it },
                         onRequestScan = requestBleScanWithPermissions,
                         onConnectDevice = connectBleWithPermissions,
                         onEnableBluetoothNow = ensureBluetoothOn,
                         onRequestOverlayPermission = requestOverlayPermission,
                         onRequestBatteryExemption = requestBatteryExemption,
+                        onRequestNotificationListener = requestNotificationListener,
                     )
                 }
             }
@@ -518,12 +534,14 @@ private fun ActiveTabContent(
     viewModel: MainViewModel,
     hasOverlayPermission: Boolean,
     isIgnoringBatteryOpt: Boolean,
+    hasNotificationListener: Boolean,
     onNavigateTab: (AppTab) -> Unit,
     onRequestScan: () -> Unit,
     onConnectDevice: (String, String) -> Unit,
     onEnableBluetoothNow: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onRequestBatteryExemption: () -> Unit,
+    onRequestNotificationListener: () -> Unit,
 ) {
     when (selectedTab) {
         AppTab.LIVE -> LiveCockpitScreen(
@@ -553,6 +571,7 @@ private fun ActiveTabContent(
             isWidescreen = isWidescreen,
             hasOverlayPermission = hasOverlayPermission,
             isIgnoringBatteryOpt = isIgnoringBatteryOpt,
+            hasNotificationListener = hasNotificationListener,
             onRequestScan = onRequestScan,
             onStopScan = viewModel::stopBleScan,
             onConnectDevice = onConnectDevice,
@@ -573,6 +592,7 @@ private fun ActiveTabContent(
             onEnableBluetoothNow = onEnableBluetoothNow,
             onRequestOverlayPermission = onRequestOverlayPermission,
             onRequestBatteryExemption = onRequestBatteryExemption,
+            onRequestNotificationListener = onRequestNotificationListener,
             onTestCarAutoStart = viewModel::simulateCarStartLaunchTest,
             onBuildDiagnosticReport = viewModel::buildDiagnosticReport,
             onClearDiagnosticLogs = viewModel::clearDiagnosticLogs,

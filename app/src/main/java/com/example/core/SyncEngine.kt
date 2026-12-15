@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import androidx.core.app.NotificationManagerCompat
 import com.example.MainActivity
 import com.example.ble.BleUiState
 import com.example.ble.ColorOrder
@@ -123,6 +124,9 @@ class SyncEngine(
 
     @Volatile
     private var lastAutoLaunchElapsedMs: Long = 0L
+
+    @Volatile
+    private var lastBtOnHandledElapsedMs: Long = 0L
 
     private fun applyLockOverrides(base: SavedAppPrefs): SavedAppPrefs {
         val lp = lockPrefs
@@ -326,6 +330,7 @@ class SyncEngine(
         // so PWM scaling via RGB achieves crisp dynamic beat contrast without double dimming.
         val hwBrightness = if (saved.coverSyncStyle == CoverSyncStyle.FIJO) saved.brightness else 100
         lastSentHwBrightness = hwBrightness
+        bleManager.setKnownHwBrightness(hwBrightness)
         bleManager.sendControlPacketsAll { profile ->
             LedProtocol.buildBrightnessPackets(profile, hwBrightness)
         }
@@ -944,14 +949,42 @@ class SyncEngine(
         }
     }
 
+    fun isSavedBleControllerAddress(address: String?): Boolean {
+        if (address.isNullOrBlank()) return false
+        return _prefs.value.savedBleDevices.any { it.address.equals(address, ignoreCase = true) }
+    }
+
+    fun onNotificationListenerConnected() {
+        val nowWall = System.currentTimeMillis()
+        val downtimeWake = wasAppDownLongEnoughForCarWake(nowWall, thresholdMs = 5_000L)
+        recordServiceAliveHeartbeat()
+        val saved = _prefs.value
+        syncForegroundServiceState(
+            savedOverride = saved,
+            forceKeepAliveForAutoConnect = saved.autoConnectBle && saved.savedBleDevices.isNotEmpty(),
+        )
+        if (!isActivityVisible &&
+            !autoOpenHandledForCurrentWake &&
+            saved.autoOpenOnCarStart &&
+            (SystemClock.elapsedRealtime() < 180_000L || downtimeWake)
+        ) {
+            val lastLaunchWall = wakePrefs.getLong("last_launch_wall_ms", 0L)
+            if (lastLaunchWall == 0L || (nowWall - lastLaunchWall) >= 20_000L) {
+                bootAutoMinimizeConsumed = false
+                DiagnosticLogger.log("BOOT", "SysBind NotificationListener -> auto-inicio (down=$downtimeWake)")
+                onCarStartedEvent(triggerOpenUi = true, reason = "notification_listener_bind")
+            }
+        }
+    }
+
     fun shouldTreatColdBootLaunchAsAutoStart(intentHasCarAutoStart: Boolean): Boolean {
         if (intentHasCarAutoStart) return true
         val saved = _prefs.value
         if (!saved.autoOpenOnCarStart || !saved.autoMinimizeAfterCarConnect) return false
         if (bootAutoMinimizeConsumed) return false
-        // Only treat untagged LAUNCHER launches as TS10 cold auto-start right after boot (< 65s);
+        // Only treat untagged LAUNCHER launches as TS10 cold auto-start right after boot (< 95s);
         // manual icon taps afterwards always stay open for the user.
-        return SystemClock.elapsedRealtime() < 65_000L
+        return SystemClock.elapsedRealtime() < 95_000L
     }
 
     fun consumeBootAutoMinimize() {
@@ -999,20 +1032,34 @@ class SyncEngine(
             }
 
             BluetoothAdapter.STATE_ON -> {
+                val nowElapsed = SystemClock.elapsedRealtime()
+                if (!wasBluetoothOff &&
+                    lastBtOnHandledElapsedMs > 0L &&
+                    (nowElapsed - lastBtOnHandledElapsedMs) < 350L
+                ) {
+                    return
+                }
+                lastBtOnHandledElapsedMs = nowElapsed
                 bleManager.handleBluetoothAdapterStateChanged(true)
                 val nowWall = System.currentTimeMillis()
                 val lastSleepWall = wakePrefs.getLong("last_sleep_wall_ms", 0L)
                 val lastLaunchWall = wakePrefs.getLong("last_launch_wall_ms", 0L)
                 val sleptWall = lastSleepWall > 0L && (nowWall - lastSleepWall) >= 5_000L
                 val downtimeWake = wasAppDownLongEnoughForCarWake(nowWall, thresholdMs = 5_000L)
-                val freshBoot = SystemClock.elapsedRealtime() < 180_000L &&
+                val freshBoot = nowElapsed < 180_000L &&
                     (lastLaunchWall == 0L || (nowWall - lastLaunchWall) >= 15_000L)
-                val freshProcessWake = !wasBluetoothOff && lastScreenOffElapsedMs == 0L &&
-                    (lastLaunchWall == 0L || (nowWall - lastLaunchWall) >= 35_000L)
-                val wokeFromBtSleep = (wasBluetoothOff || sleptWall || downtimeWake || freshBoot || freshProcessWake) &&
-                    !isActivityVisible && !autoOpenHandledForCurrentWake
+                val wokeFromBtSleep = CarWakePolicy.shouldOpenForBluetoothOn(
+                    wasBluetoothOff = wasBluetoothOff,
+                    sleptWall = sleptWall,
+                    downtimeWake = downtimeWake,
+                    freshBoot = freshBoot,
+                    isActivityVisible = isActivityVisible,
+                    autoOpenHandledForCurrentWake = autoOpenHandledForCurrentWake,
+                )
                 if (wokeFromBtSleep) {
                     bootAutoMinimizeConsumed = false
+                    lastScreenOffElapsedMs = 0L
+                    wakePrefs.edit().remove("last_sleep_wall_ms").apply()
                 }
                 wasBluetoothOff = false
                 DiagnosticLogger.log(
@@ -1029,9 +1076,14 @@ class SyncEngine(
 
     fun onScreenOrUserWake(
         reason: String = "screen_on",
+        sourceDeviceAddress: String? = null,
         requireExplicitSleep: Boolean = false,
         onComplete: (() -> Unit)? = null,
     ) {
+        if (isSavedBleControllerAddress(sourceDeviceAddress)) {
+            onComplete?.invoke()
+            return
+        }
         val elapsed = SystemClock.elapsedRealtime()
         val nowWall = System.currentTimeMillis()
         val lastSleepWall = wakePrefs.getLong("last_sleep_wall_ms", 0L)
@@ -1042,18 +1094,31 @@ class SyncEngine(
         val downtimeWake = wasAppDownLongEnoughForCarWake(nowWall, thresholdMs = 5_000L)
         val freshBoot = elapsed < 180_000L &&
             (lastLaunchWall == 0L || (nowWall - lastLaunchWall) >= 15_000L)
-        // TS10 deep sleep often freezes CPU before ACTION_SCREEN_OFF is delivered or kills the process
-        val missedScreenOffWake = !requireExplicitSleep && lastScreenOffElapsedMs == 0L &&
-            (lastLaunchWall == 0L || (nowWall - lastLaunchWall) >= 35_000L)
 
-        val wakeDetected = sleptElapsed || sleptWall || downtimeWake || freshBoot || missedScreenOffWake
+        val wakeDetected = !requireExplicitSleep &&
+            CarWakePolicy.hasGenuineWakeEvidence(
+                wasBluetoothOff = wasBluetoothOff,
+                sleptElapsed = sleptElapsed,
+                sleptWall = sleptWall,
+                downtimeWake = downtimeWake,
+                freshBoot = freshBoot,
+            )
         if (wakeDetected) {
             lastScreenOffElapsedMs = 0L
             wakePrefs.edit().remove("last_sleep_wall_ms").apply()
             autoOpenHandledForCurrentWake = false
             bootAutoMinimizeConsumed = false
         }
-        val shouldOpen = wakeDetected && !isActivityVisible && !autoOpenHandledForCurrentWake
+        val shouldOpen = CarWakePolicy.shouldOpenForScreenOrDeviceWake(
+            wasBluetoothOff = wasBluetoothOff,
+            sleptElapsed = sleptElapsed,
+            sleptWall = sleptWall,
+            downtimeWake = downtimeWake,
+            freshBoot = freshBoot,
+            isSavedBleDevice = false,
+            isActivityVisible = isActivityVisible,
+            autoOpenHandledForCurrentWake = autoOpenHandledForCurrentWake,
+        )
         DiagnosticLogger.log(
             "BOOT",
             "Wake($reason): open=$shouldOpen sElap=$sleptElapsed sWall=$sleptWall down=$downtimeWake boot=$freshBoot vis=$isActivityVisible",
@@ -1069,20 +1134,17 @@ class SyncEngine(
      * Fires MainActivity synchronously inside BroadcastReceiver.onReceive() while the system's
      * temporary Background Activity Launch (BAL) exemption is active (before coroutines/delays).
      */
-    fun launchFromBroadcastSynchronously(reason: String) {
+    fun launchFromBroadcastSynchronously(
+        reason: String,
+        sourceDeviceAddress: String? = null,
+    ) {
         val saved = _prefs.value
         if (!saved.autoOpenOnCarStart) return
+        if (isSavedBleControllerAddress(sourceDeviceAddress)) return
 
         val nowElapsed = SystemClock.elapsedRealtime()
         val nowWall = System.currentTimeMillis()
-        val isExplicitBootOrAcc = reason.contains("BOOT", ignoreCase = true) ||
-            reason.contains("ACC", ignoreCase = true) ||
-            reason.contains("POWER_ON", ignoreCase = true) ||
-            reason.contains("POWERON", ignoreCase = true) ||
-            reason.contains("WAKEUP", ignoreCase = true) ||
-            reason.contains("DREAMING_STOPPED", ignoreCase = true) ||
-            reason.contains("MainUI.START", ignoreCase = true) ||
-            reason.contains("PACKAGE_REPLACED", ignoreCase = true)
+        val isExplicitBootOrAcc = CarWakePolicy.isExplicitCarStartAction(reason)
 
         if (isExplicitBootOrAcc) {
             if (!isActivityVisible) {
@@ -1097,9 +1159,13 @@ class SyncEngine(
             val downtimeWake = wasAppDownLongEnoughForCarWake(nowWall, thresholdMs = 5_000L)
             val freshBoot = nowElapsed < 180_000L &&
                 (lastLaunchWall == 0L || (nowWall - lastLaunchWall) >= 15_000L)
-            val missedOffWake = lastScreenOffElapsedMs == 0L &&
-                (lastLaunchWall == 0L || (nowWall - lastLaunchWall) >= 35_000L)
-            val wakeDetected = wasBluetoothOff || sleptElapsed || sleptWall || downtimeWake || freshBoot || missedOffWake
+            val wakeDetected = CarWakePolicy.hasGenuineWakeEvidence(
+                wasBluetoothOff = wasBluetoothOff,
+                sleptElapsed = sleptElapsed,
+                sleptWall = sleptWall,
+                downtimeWake = downtimeWake,
+                freshBoot = freshBoot,
+            )
             if (!wakeDetected) return
             if (!isActivityVisible) {
                 autoOpenHandledForCurrentWake = false
@@ -1111,7 +1177,11 @@ class SyncEngine(
         if (nowElapsed - lastAutoLaunchElapsedMs < 6_000L) return
 
         DiagnosticLogger.log("BOOT", "Lanzamiento síncrono en broadcast ($reason)")
-        launchMainActivityForCarStart(retryIfCovered = true, bypassVisibleCheck = false)
+        launchMainActivityForCarStart(
+            retryIfCovered = true,
+            bypassVisibleCheck = false,
+            extendedColdBootRetry = isExplicitBootOrAcc || nowElapsed < 180_000L,
+        )
     }
 
     fun onCarStartedEvent(
@@ -1164,7 +1234,10 @@ class SyncEngine(
                 }
 
                 if (triggerOpenUi && saved.autoOpenOnCarStart && !autoOpenHandledForCurrentWake) {
-                    launchMainActivityForCarStart(retryIfCovered = true)
+                    launchMainActivityForCarStart(
+                        retryIfCovered = true,
+                        extendedColdBootRetry = isBootOrAccAction || SystemClock.elapsedRealtime() < 180_000L,
+                    )
                 }
 
                 if (saved.autoConnectBle &&
@@ -1197,6 +1270,7 @@ class SyncEngine(
     private fun launchMainActivityForCarStart(
         retryIfCovered: Boolean = false,
         bypassVisibleCheck: Boolean = false,
+        extendedColdBootRetry: Boolean = false,
     ) {
         val now = SystemClock.elapsedRealtime()
         if (!bypassVisibleCheck && (isActivityVisible || autoOpenHandledForCurrentWake)) return
@@ -1264,7 +1338,11 @@ class SyncEngine(
         if (retryIfCovered) {
             retryLaunchJob?.cancel()
             retryLaunchJob = scope.launch {
-                val delays = listOf(1600L, 2000L, 2600L)
+                val delays = if (extendedColdBootRetry) {
+                    listOf(1800L, 2500L, 3500L, 4500L)
+                } else {
+                    listOf(1600L, 2200L, 3000L)
+                }
                 for ((idx, waitMs) in delays.withIndex()) {
                     delay(waitMs)
                     if (isActivityVisible && autoOpenHandledForCurrentWake) break
@@ -1329,6 +1407,8 @@ class SyncEngine(
         val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val isNoBattery = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
             pm?.isIgnoringBatteryOptimizations(appContext.packageName) == true
+        val hasSysBind = NotificationManagerCompat.getEnabledListenerPackages(appContext)
+            .contains(appContext.packageName)
 
         val devsSummary = ble.devicesByAddress.values.joinToString(" ; ") { d ->
             val eff = bleManager.effectiveProfileForAddress(d.address, d.detectedProfile).id
@@ -1339,7 +1419,7 @@ class SyncEngine(
         val palStr = "P=${hex6(pb.palette.primaryArgb)} S=${hex6(pb.palette.secondaryArgb)} A=${hex6(pb.palette.accentArgb)} slot=${pb.activePaletteSlot}"
         val bpmStr = pb.detectedBpm?.let { "${it.roundToInt()}BPM(${pb.beatSourceLabel ?: "-"})" } ?: "sin-BPM"
         val header = listOf(
-            "TS10 Permisos: BT_ON=${ble.isBluetoothEnabled} Overlay=$hasOverlay SinAhorro=$isNoBattery AutoOpen=${saved.autoOpenOnCarStart} AutoMin=${saved.autoMinimizeAfterCarConnect}",
+            "TS10 Permisos: BT_ON=${ble.isBluetoothEnabled} Overlay=$hasOverlay SinAhorro=$isNoBattery SysBind=$hasSysBind AutoOpen=${saved.autoOpenOnCarStart} AutoMin=${saved.autoMinimizeAfterCarConnect}",
             "Estado LED: power=${saved.powerOn} sync=${saved.syncEnabled} modo=${saved.coverSyncStyle.id} onda=${saved.pulseWaveform.id} beatSync=${saved.syncBeatToMusic}(half=${saved.beatHalfTime}) $bpmStr",
             "Ajustes: brillo=${saved.brightness}% minPulso=${saved.pulseMinBrightness}% vel=${saved.transitionSpeed} suavColor=${saved.colorSmoothingSpeed} pureCal=${saved.pureLedCalibration} balTiras=${saved.stripBalancePercent}% ultraEstable=${saved.ultraStableLongStrips}",
             "Color vivo: ${hex6(pb.liveLedArgb)} @ ${pb.liveBrightnessPercent}% | Paleta: $palStr",
@@ -1384,6 +1464,7 @@ class SyncEngine(
             val hwBrightness = if (saved.coverSyncStyle == CoverSyncStyle.FIJO) clamped else 100
             if (saved.powerOn && hwBrightness != lastSentHwBrightness) {
                 lastSentHwBrightness = hwBrightness
+                bleManager.setKnownHwBrightness(hwBrightness)
                 bleManager.sendControlPacketsAll { profile ->
                     LedProtocol.buildBrightnessPackets(profile, hwBrightness)
                 }
@@ -1461,6 +1542,7 @@ class SyncEngine(
                 val hwBrightness = if (style == CoverSyncStyle.FIJO) saved.brightness else 100
                 if (hwBrightness != lastSentHwBrightness) {
                     lastSentHwBrightness = hwBrightness
+                    bleManager.setKnownHwBrightness(hwBrightness)
                     bleManager.sendControlPacketsAll { profile ->
                         LedProtocol.buildBrightnessPackets(profile, hwBrightness)
                     }

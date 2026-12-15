@@ -139,6 +139,7 @@ class SymphonyBleManager(private val context: Context) {
         var lastSentPackets: List<ByteArray>? = null,
         @Volatile var lastWriteElapsedMs: Long = 0L,
         @Volatile var lastFootwellKeepaliveMs: Long = 0L,
+        @Volatile var footwellKeepaliveCycle: Int = 0,
         @Volatile var pendingWrite: CompletableDeferred<Boolean>? = null,
         var connectTimeoutJob: Job? = null,
     )
@@ -163,6 +164,12 @@ class SymphonyBleManager(private val context: Context) {
     private var lastPowerOn: Boolean = true
 
     @Volatile
+    private var lastHwBrightness: Int = 100
+
+    @Volatile
+    private var lastGlobalFootwellTxElapsedMs: Long = 0L
+
+    @Volatile
     private var lastUiTxEmitElapsedMs: Long = 0L
 
     @Volatile
@@ -170,6 +177,10 @@ class SymphonyBleManager(private val context: Context) {
 
     fun setUltraStableLongStrips(enabled: Boolean) {
         ultraStableLongStrips = enabled
+    }
+
+    fun setKnownHwBrightness(brightnessPercent: Int) {
+        lastHwBrightness = brightnessPercent.coerceIn(10, 100)
     }
 
     init {
@@ -818,28 +829,29 @@ class SymphonyBleManager(private val context: Context) {
                                 sentPrimaryCount++
                             }
 
-                            // Phase 2: wait per-node WS281x strip latch time before sending 0x7E footwells
+                            // Phase 2: wait per-node WS281x strip latch AND global 0x7E RF air-gap between controllers
                             val hasFootwells = diffed.any { it.second.size > 1 && it.second[1] != null }
                             if (hasFootwells) {
-                                var sentFootwellCount = 0
+                                val footwellRfGapMs = if (stable) 135L else 85L
                                 for ((i, entry) in diffed.withIndex()) {
                                     if (!isActive) break
                                     val (node, toSend) = entry
                                     val pkt1 = toSend.getOrNull(1) ?: continue
                                     if (node.status != BleConnectionStatus.CONNECTED) continue
-                                    val elapsedSinceP1 = SystemClock.elapsedRealtime() - node.lastWriteElapsedMs
-                                    val needWait = (sameNodePhaseMinMs - elapsedSinceP1).coerceAtLeast(0L)
+                                    val nowElapsed = SystemClock.elapsedRealtime()
+                                    val waitSameNode = (sameNodePhaseMinMs - (nowElapsed - node.lastWriteElapsedMs)).coerceAtLeast(0L)
+                                    val waitGlobalRf = (footwellRfGapMs - (nowElapsed - lastGlobalFootwellTxElapsedMs)).coerceAtLeast(0L)
+                                    val needWait = maxOf(waitSameNode, waitGlobalRf)
                                     if (needWait > 0L) {
                                         delay(needWait)
-                                    } else if (sentFootwellCount > 0) {
-                                        delay(interControllerGapMs)
                                     }
                                     val ok = writeBytesSerialized(node, pkt1, note = "LIVE-P2")
                                     if (ok) {
+                                        val doneElapsed = SystemClock.elapsedRealtime()
                                         markPacketSent(node, 1, planned[i].second[1], planned[i].second.size)
-                                        node.lastFootwellKeepaliveMs = SystemClock.elapsedRealtime()
+                                        node.lastFootwellKeepaliveMs = doneElapsed
+                                        lastGlobalFootwellTxElapsedMs = doneElapsed
                                     }
-                                    sentFootwellCount++
                                 }
                             }
 
@@ -848,45 +860,67 @@ class SymphonyBleManager(private val context: Context) {
                         }
                     }
                 } else if (lastPowerOn) {
-                    // Gentle 0x7E footwell keepalive when idle (e.g. FIJO mode or door RF box late-wake)
+                    // Alternating staggered 0x7E footwell keepalive (1500ms global separation between
+                    // controllers so sibling 433MHz/2.4GHz door RF bridges never collide on the air),
+                    // plus periodic 0x7E-only wake/brightness re-arm in case a sub-box booted late.
                     val lastTarget = lastDispatchedTarget.get()
                     if (lastTarget != null) {
                         val now = SystemClock.elapsedRealtime()
-                        val staleNode = nodes.values
-                            .filter {
-                                it.status == BleConnectionStatus.CONNECTED &&
-                                    it.lastFootwellKeepaliveMs > 0L &&
-                                    (now - it.lastFootwellKeepaliveMs) >= 2800L
-                            }
-                            .sortedBy { it.address }
-                            .firstOrNull { node ->
-                                val prof = effectiveProfileFor(node)
-                                prof == ProtocolProfile.LEDCAR_01 || prof == ProtocolProfile.ELK_LED_LAMP
-                            }
-                        if (staleNode != null) {
-                            val elapsedSinceWrite = now - staleNode.lastWriteElapsedMs
-                            if (elapsedSinceWrite < sameNodePhaseMinMs) {
-                                delay(sameNodePhaseMinMs - elapsedSinceWrite)
-                            }
-                            val prof = effectiveProfileFor(staleNode)
-                            val packets = LedProtocol.buildColorPackets(
-                                profile = prof,
-                                stripArgb = lastTarget.primaryArgb,
-                                footwellArgb = lastTarget.secondaryArgb,
-                                brightnessPercent = lastTarget.brightnessPercent,
-                                colorOrder = effectiveColorOrderFor(staleNode, lastTarget.defaultColorOrder),
-                                pureLedCalibration = lastTarget.pureLedCalibration,
-                                stripBalancePercent = lastTarget.stripBalancePercent,
-                            )
-                            val footwellPkt = packets.lastOrNull()
-                            if (footwellPkt != null && footwellPkt.isNotEmpty() && footwellPkt[0] == 0x7E.toByte()) {
-                                val ok = writeBytesSerialized(staleNode, footwellPkt, note = "KEEPALIVE-7E")
-                                if (ok) {
-                                    staleNode.lastFootwellKeepaliveMs = SystemClock.elapsedRealtime()
+                        val globalStaggerMs = 1500L
+                        val perNodePeriodMs = 3200L
+                        if ((now - lastGlobalFootwellTxElapsedMs) >= globalStaggerMs) {
+                            val staleNode = nodes.values
+                                .filter {
+                                    it.status == BleConnectionStatus.CONNECTED &&
+                                        it.lastFootwellKeepaliveMs > 0L &&
+                                        (now - it.lastFootwellKeepaliveMs) >= perNodePeriodMs
                                 }
+                                .sortedBy { it.lastFootwellKeepaliveMs }
+                                .firstOrNull { node ->
+                                    val prof = effectiveProfileFor(node)
+                                    prof == ProtocolProfile.LEDCAR_01 || prof == ProtocolProfile.ELK_LED_LAMP
+                                }
+                            if (staleNode != null) {
+                                val elapsedSinceWrite = now - staleNode.lastWriteElapsedMs
+                                if (elapsedSinceWrite < sameNodePhaseMinMs) {
+                                    delay(sameNodePhaseMinMs - elapsedSinceWrite)
+                                }
+                                val prof = effectiveProfileFor(staleNode)
+                                val packets = LedProtocol.buildColorPackets(
+                                    profile = prof,
+                                    stripArgb = lastTarget.primaryArgb,
+                                    footwellArgb = lastTarget.secondaryArgb,
+                                    brightnessPercent = lastTarget.brightnessPercent,
+                                    colorOrder = effectiveColorOrderFor(staleNode, lastTarget.defaultColorOrder),
+                                    pureLedCalibration = lastTarget.pureLedCalibration,
+                                    stripBalancePercent = lastTarget.stripBalancePercent,
+                                )
+                                val footwellPkt = packets.lastOrNull()
+                                if (footwellPkt != null && footwellPkt.isNotEmpty() && footwellPkt[0] == 0x7E.toByte()) {
+                                    val cycle = staleNode.footwellKeepaliveCycle
+                                    if (prof == ProtocolProfile.LEDCAR_01 && (cycle == 0 || cycle % 4 == 0)) {
+                                        val wake7E = LedProtocol.buildPowerPackets(prof, true)
+                                            .lastOrNull { it.isNotEmpty() && it[0] == 0x7E.toByte() }
+                                        val br7E = LedProtocol.buildBrightnessPackets(prof, lastHwBrightness)
+                                            .lastOrNull { it.isNotEmpty() && it[0] == 0x7E.toByte() }
+                                        if (wake7E != null) {
+                                            writeBytesSerialized(staleNode, wake7E, note = "KEEPALIVE-7E-WAKE")
+                                            delay(125L)
+                                        }
+                                        if (br7E != null) {
+                                            writeBytesSerialized(staleNode, br7E, note = "KEEPALIVE-7E-BR")
+                                            delay(125L)
+                                        }
+                                    }
+                                    writeBytesSerialized(staleNode, footwellPkt, note = "KEEPALIVE-7E")
+                                    val doneElapsed = SystemClock.elapsedRealtime()
+                                    staleNode.footwellKeepaliveCycle = cycle + 1
+                                    staleNode.lastFootwellKeepaliveMs = doneElapsed
+                                    lastGlobalFootwellTxElapsedMs = doneElapsed
+                                }
+                                delay(45L)
+                                continue
                             }
-                            delay(45L)
-                            continue
                         }
                     }
                 }
@@ -928,17 +962,20 @@ class SymphonyBleManager(private val context: Context) {
         stripBalancePercent: Int,
     ) {
         lastPowerOn = powerOn
+        lastHwBrightness = hwBrightness.coerceIn(10, 100)
         val targets = nodes.values
             .filter { it.status == BleConnectionStatus.CONNECTED && it.address in addresses }
             .sortedBy { it.address }
         if (targets.isEmpty()) return
 
         DiagnosticLogger.log("BLE", "Restaurando ${targets.size} controlador(es) nuevo(s) power=$powerOn br=$hwBrightness")
-        targets.forEach { node ->
+        val restoreNow = SystemClock.elapsedRealtime()
+        targets.forEachIndexed { idx, node ->
             val profile = effectiveProfileFor(node)
             val order = effectiveColorOrderFor(node, defaultColorOrder)
             node.lastSentPackets = null
-            node.lastFootwellKeepaliveMs = 0L
+            node.footwellKeepaliveCycle = 0
+            node.lastFootwellKeepaliveMs = if (powerOn) restoreNow + (idx * 1500L) else 0L
 
             LedProtocol.buildPowerPackets(profile, powerOn).forEach { pkt ->
                 controlChannel.trySend(node.address to pkt)

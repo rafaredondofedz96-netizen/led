@@ -239,8 +239,10 @@ internal fun ProtocolProfile.shortChipLabel(): String = when (this) {
 internal fun Ts10AutoStartPermissionsCard(
     hasOverlayPermission: Boolean,
     isIgnoringBatteryOpt: Boolean,
+    hasNotificationListener: Boolean,
     onRequestOverlayPermission: () -> Unit,
     onRequestBatteryExemption: () -> Unit,
+    onRequestNotificationListener: () -> Unit,
     onTestCarAutoStart: () -> Unit,
 ) {
     Surface(
@@ -248,7 +250,7 @@ internal fun Ts10AutoStartPermissionsCard(
         color = CockpitSurface,
         border = BorderStroke(
             1.dp,
-            if (hasOverlayPermission && isIgnoringBatteryOpt) SpotifyGreen.copy(alpha = 0.55f)
+            if (hasOverlayPermission && isIgnoringBatteryOpt && hasNotificationListener) SpotifyGreen.copy(alpha = 0.55f)
             else AmberWarn.copy(alpha = 0.65f),
         ),
     ) {
@@ -258,7 +260,7 @@ internal fun Ts10AutoStartPermissionsCard(
         ) {
             Text("Permisos Radio TS10 (Auto-Inicio)", style = MaterialTheme.typography.titleLarge)
             Text(
-                text = "En radios TS10, además de estos 2 permisos de Android, añade SymphonySync a la \"Lista Blanca / App de inicio\" en Ajustes del Coche para que no la cierre al dormir.",
+                text = "Para que TS10 arranque y reconecte al volver al coche tras dormir, activa estos permisos (y protege la app en Lista Blanca de Ajustes del Coche si existe).",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary,
             )
@@ -313,6 +315,33 @@ internal fun Ts10AutoStartPermissionsCard(
                             .testTag("grant_battery_button"),
                     ) {
                         Text("Permitir", color = AmberWarn)
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Anclaje del sistema (Re-arranque TS10)", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = if (hasNotificationListener) "Activo (Android reancla la app tras dormir)"
+                        else "Recomendado: permite a Android revivir SymphonySync en caliente",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (hasNotificationListener) SpotifyGreen else AmberWarn,
+                    )
+                }
+                if (!hasNotificationListener) {
+                    OutlinedButton(
+                        onClick = onRequestNotificationListener,
+                        border = BorderStroke(1.dp, AmberWarn),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("grant_sysbind_button"),
+                    ) {
+                        Text("Activar", color = AmberWarn)
                     }
                 }
             }

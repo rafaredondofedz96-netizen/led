@@ -3,6 +3,7 @@ package com.example
 import com.example.ble.ColorOrder
 import com.example.ble.LedProtocol
 import com.example.ble.ProtocolProfile
+import com.example.core.CarWakePolicy
 import com.example.data.CoverSyncStyle
 import com.example.spotify.AlbumPaletteExtractor
 import com.example.spotify.TrackBeatAnalyzer
@@ -518,5 +519,60 @@ class ExampleUnitTest {
         val rbMid = AlbumPaletteExtractor.lerpNeonClean(red, blue, 0.5f)
         val rbPeak = maxOf((rbMid shr 16) and 0xFF, (rbMid shr 8) and 0xFF, rbMid and 0xFF)
         assertTrue("Red->Blue crossover should never dip below 28% diode turn-on ($rbPeak)", rbPeak >= 34)
+    }
+
+    @Test
+    fun `car wake policy blocks spurious mid-drive bt on and saved ble reconnect popups while allowing real wakes`() {
+        // Spurious BT STATE_ON while already awake in background (no STATE_OFF, no sleep, not cold boot)
+        assertFalse(
+            CarWakePolicy.shouldOpenForBluetoothOn(
+                wasBluetoothOff = false,
+                sleptWall = false,
+                downtimeWake = false,
+                freshBoot = false,
+                isActivityVisible = false,
+                autoOpenHandledForCurrentWake = false,
+            )
+        )
+
+        // Genuine BT OFF -> ON wake in background
+        assertTrue(
+            CarWakePolicy.shouldOpenForBluetoothOn(
+                wasBluetoothOff = true,
+                sleptWall = false,
+                downtimeWake = false,
+                freshBoot = false,
+                isActivityVisible = false,
+                autoOpenHandledForCurrentWake = false,
+            )
+        )
+
+        // Saved BLE LED controller reconnecting after sleep must never pop UI
+        assertFalse(
+            CarWakePolicy.shouldOpenForScreenOrDeviceWake(
+                wasBluetoothOff = false,
+                sleptElapsed = true,
+                sleptWall = true,
+                downtimeWake = true,
+                freshBoot = false,
+                isSavedBleDevice = true,
+                isActivityVisible = false,
+                autoOpenHandledForCurrentWake = false,
+            )
+        )
+
+        // Real car head-unit resume (downtime >= 5s or screen slept >= 5s) when not our BLE device
+        assertTrue(
+            CarWakePolicy.shouldOpenForScreenOrDeviceWake(
+                wasBluetoothOff = false,
+                sleptElapsed = false,
+                sleptWall = false,
+                downtimeWake = true,
+                freshBoot = false,
+                isSavedBleDevice = false,
+                isActivityVisible = false,
+                autoOpenHandledForCurrentWake = false,
+            )
+        )
     }
 }

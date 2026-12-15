@@ -1,5 +1,6 @@
 package com.example.service
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -16,6 +17,7 @@ import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.SymphonyApp
+import com.example.core.DiagnosticLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -326,6 +328,37 @@ class SymphonySyncService : Service() {
             }
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(channel)
+        }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        val app = application as? SymphonyApp ?: return
+        val saved = app.syncEngine.prefs.value
+        if (saved.autoOpenOnCarStart || (saved.autoConnectBle && saved.savedBleDevices.isNotEmpty())) {
+            DiagnosticLogger.log("BOOT", "Service onTaskRemoved -> programando reinicio")
+            val restartIntent = Intent(applicationContext, SymphonySyncService::class.java)
+            val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                PendingIntent.getForegroundService(
+                    applicationContext,
+                    402,
+                    restartIntent,
+                    PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE,
+                )
+            } else {
+                PendingIntent.getService(
+                    applicationContext,
+                    402,
+                    restartIntent,
+                    PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE,
+                )
+            }
+            val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+            am?.set(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + 1200L,
+                pi,
+            )
         }
     }
 

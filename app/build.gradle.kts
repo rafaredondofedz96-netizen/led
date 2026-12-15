@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.symphonysync.kvrxmp"
     minSdk = 24
     targetSdk = 36
-    versionCode = 16
-    versionName = "2.3.1"
+    versionCode = 17
+    versionName = "2.3.2"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

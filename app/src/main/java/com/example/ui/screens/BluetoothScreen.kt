@@ -56,6 +56,7 @@ fun BluetoothScreen(
     isWidescreen: Boolean,
     hasOverlayPermission: Boolean,
     isIgnoringBatteryOpt: Boolean,
+    hasNotificationListener: Boolean,
     onRequestScan: () -> Unit,
     onStopScan: () -> Unit,
     onConnectDevice: (String, String) -> Unit,
@@ -76,6 +77,7 @@ fun BluetoothScreen(
     onEnableBluetoothNow: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onRequestBatteryExemption: () -> Unit,
+    onRequestNotificationListener: () -> Unit,
     onTestCarAutoStart: () -> Unit,
     onBuildDiagnosticReport: () -> String,
     onClearDiagnosticLogs: () -> Unit,
@@ -112,8 +114,10 @@ fun BluetoothScreen(
                 Ts10AutoStartPermissionsCard(
                     hasOverlayPermission = hasOverlayPermission,
                     isIgnoringBatteryOpt = isIgnoringBatteryOpt,
+                    hasNotificationListener = hasNotificationListener,
                     onRequestOverlayPermission = onRequestOverlayPermission,
                     onRequestBatteryExemption = onRequestBatteryExemption,
+                    onRequestNotificationListener = onRequestNotificationListener,
                     onTestCarAutoStart = onTestCarAutoStart,
                 )
                 ColorCalibrationCard(
@@ -183,8 +187,10 @@ fun BluetoothScreen(
             Ts10AutoStartPermissionsCard(
                 hasOverlayPermission = hasOverlayPermission,
                 isIgnoringBatteryOpt = isIgnoringBatteryOpt,
+                hasNotificationListener = hasNotificationListener,
                 onRequestOverlayPermission = onRequestOverlayPermission,
                 onRequestBatteryExemption = onRequestBatteryExemption,
+                onRequestNotificationListener = onRequestNotificationListener,
                 onTestCarAutoStart = onTestCarAutoStart,
             )
             DiscoveredDevicesCard(

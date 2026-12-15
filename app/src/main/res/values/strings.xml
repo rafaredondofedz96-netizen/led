@@ -33,4 +33,5 @@
     <string name="notif_channel_name">Sincronización LED Symphony</string>
     <string name="notif_channel_desc">Mantiene la sincronización de colores de Spotify con las luces LED del coche.</string>
     <string name="notif_stop_action">Detener</string>
+    <string name="notif_listener_label">Auto-inicio y música SymphonySync</string>
 </resources>

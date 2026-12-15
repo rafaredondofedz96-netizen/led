@@ -8,22 +8,28 @@ import android.bluetooth.BluetoothProfile
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import com.example.SymphonyApp
 import com.example.core.DiagnosticLogger
 
 /**
  * Handles TS10 car head-unit cold boots, quickboot wakes, ACC-ON / ACC-OFF signals,
- * sleep wakes, user unlock, and Bluetooth adapter power-on. Starts SymphonySyncService
- * synchronously inside onReceive so TS10 grants immediate foreground priority.
+ * sleep wakes, car-kit Bluetooth A2DP-Sink / HFP-Client connections, and BT adapter power-on.
+ * Filters out saved BLE LED controller ACL reconnects so LED strips never pop UI while driving.
  */
 class BootAndCarStartReceiver : BroadcastReceiver() {
+
+    companion object {
+        private const val ACTION_A2DP_SINK_CONN =
+            "android.bluetooth.a2dp-sink.profile.action.CONNECTION_STATE_CHANGED"
+        private const val ACTION_HFP_CLIENT_CONN =
+            "android.bluetooth.headsetclient.profile.action.CONNECTION_STATE_CHANGED"
+    }
 
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
         val app = context.applicationContext as? SymphonyApp ?: return
         val engine = app.syncEngine
-
-        DiagnosticLogger.log("BOOT", "Broadcast recibido: $action")
 
         when (action) {
             Intent.ACTION_BOOT_COMPLETED,
@@ -51,6 +57,7 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
             "com.syu.ms.ACC_ON",
             "com.xyauto.broadcast.ACC_ON",
             "com.tw.acc.on" -> {
+                DiagnosticLogger.log("BOOT", "Broadcast recibido: $action")
                 startSyncServiceSynchronously(context)
                 engine.launchFromBroadcastSynchronously(action)
                 val pending = goAsync()
@@ -73,10 +80,12 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
             "com.qf.action.ACC_OFF",
             "com.syu.ms.ACC_OFF",
             "com.xyauto.broadcast.ACC_OFF" -> {
+                DiagnosticLogger.log("BOOT", "Broadcast recibido: $action")
                 engine.onCarAccOff()
             }
 
             Intent.ACTION_POWER_CONNECTED -> {
+                DiagnosticLogger.log("BOOT", "Broadcast recibido: $action")
                 startSyncServiceSynchronously(context)
                 engine.launchFromBroadcastSynchronously(action)
                 val pending = goAsync()
@@ -88,27 +97,58 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
             }
 
             BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                val deviceAddress = extractBtDeviceAddress(intent)
+                if (engine.isSavedBleControllerAddress(deviceAddress)) {
+                    // Own BLE LED strip reconnecting while driving — never treat as car ignition.
+                    return
+                }
+                DiagnosticLogger.log("BOOT", "Broadcast recibido: $action (${deviceAddress?.takeLast(5) ?: "?"})")
                 startSyncServiceSynchronously(context)
-                engine.launchFromBroadcastSynchronously(action)
+                engine.launchFromBroadcastSynchronously(action, sourceDeviceAddress = deviceAddress)
                 val pending = goAsync()
                 engine.onScreenOrUserWake(
                     reason = action,
+                    sourceDeviceAddress = deviceAddress,
                     requireExplicitSleep = false,
                     onComplete = { pending.finish() },
                 )
             }
 
+            BluetoothAdapter.ACTION_CONNECTION_STATE_CHANGED -> {
+                val connState = intent.getIntExtra(BluetoothAdapter.EXTRA_CONNECTION_STATE, -1)
+                if (connState == BluetoothAdapter.STATE_CONNECTED) {
+                    val deviceAddress = extractBtDeviceAddress(intent)
+                    if (engine.isSavedBleControllerAddress(deviceAddress)) return
+                    DiagnosticLogger.log("BOOT", "Broadcast recibido: BT_ADAPTER_CONNECTED")
+                    startSyncServiceSynchronously(context)
+                    engine.launchFromBroadcastSynchronously(action, sourceDeviceAddress = deviceAddress)
+                    val pending = goAsync()
+                    engine.onScreenOrUserWake(
+                        reason = "bt_adapter_connected",
+                        sourceDeviceAddress = deviceAddress,
+                        requireExplicitSleep = false,
+                        onComplete = { pending.finish() },
+                    )
+                }
+            }
+
             BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED,
-            BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED -> {
+            BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED,
+            ACTION_A2DP_SINK_CONN,
+            ACTION_HFP_CLIENT_CONN -> {
                 val connState = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
                 if (connState == BluetoothProfile.STATE_CONNECTED ||
                     connState == BluetoothProfile.STATE_CONNECTING
                 ) {
+                    val deviceAddress = extractBtDeviceAddress(intent)
+                    if (engine.isSavedBleControllerAddress(deviceAddress)) return
+                    DiagnosticLogger.log("BOOT", "Broadcast recibido: $action (st=$connState)")
                     startSyncServiceSynchronously(context)
-                    engine.launchFromBroadcastSynchronously(action)
+                    engine.launchFromBroadcastSynchronously(action, sourceDeviceAddress = deviceAddress)
                     val pending = goAsync()
                     engine.onScreenOrUserWake(
                         reason = action,
+                        sourceDeviceAddress = deviceAddress,
                         requireExplicitSleep = false,
                         onComplete = { pending.finish() },
                     )
@@ -127,6 +167,7 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
             Intent.ACTION_SCREEN_ON,
             Intent.ACTION_USER_PRESENT,
             "android.intent.action.DREAMING_STOPPED" -> {
+                DiagnosticLogger.log("BOOT", "Broadcast recibido: $action")
                 startSyncServiceSynchronously(context)
                 engine.launchFromBroadcastSynchronously(action)
                 val pending = goAsync()
@@ -141,6 +182,16 @@ class BootAndCarStartReceiver : BroadcastReceiver() {
                 engine.onScreenOff()
             }
         }
+    }
+
+    private fun extractBtDeviceAddress(intent: Intent): String? {
+        val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+        }
+        return device?.address
     }
 
     private fun startSyncServiceSynchronously(context: Context) {
