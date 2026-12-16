@@ -139,7 +139,9 @@ class SymphonyBleManager(private val context: Context) {
         var lastSentPackets: List<ByteArray>? = null,
         @Volatile var lastWriteElapsedMs: Long = 0L,
         @Volatile var lastFootwellKeepaliveMs: Long = 0L,
-        @Volatile var footwellKeepaliveCycle: Int = 0,
+        @Volatile var consecutiveWriteFailures: Int = 0,
+        @Volatile var consecutiveNoCb: Int = 0,
+        @Volatile var hasSeenWriteCallback: Boolean = false,
         @Volatile var pendingWrite: CompletableDeferred<Boolean>? = null,
         var connectTimeoutJob: Job? = null,
     )
@@ -477,7 +479,7 @@ class SymphonyBleManager(private val context: Context) {
             val current = nodes[address]
             if (current === node && current.status != BleConnectionStatus.CONNECTED) {
                 DiagnosticLogger.log("BLE", "Timeout conexión $name($address) 10s", isError = true)
-                closeNodeInternal(address)
+                closeNodeInternal(address, clearGattCache = true)
                 publishNodesState()
                 scheduleImmediateRetryIfEligible(address, name)
             }
@@ -501,7 +503,7 @@ class SymphonyBleManager(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    private fun closeNodeInternal(address: String) {
+    private fun closeNodeInternal(address: String, clearGattCache: Boolean = false) {
         val node = nodes.remove(address) ?: return
         node.connectTimeoutJob?.cancel()
         node.connectTimeoutJob = null
@@ -515,8 +517,18 @@ class SymphonyBleManager(private val context: Context) {
         if (oldGatt != null && hasBleConnectPermission()) {
             runCatching {
                 oldGatt.disconnect()
+                if (clearGattCache) {
+                    refreshGattCache(oldGatt)
+                }
                 oldGatt.close()
             }
+        }
+    }
+
+    private fun refreshGattCache(gatt: BluetoothGatt) {
+        runCatching {
+            val refreshMethod = gatt.javaClass.getMethod("refresh")
+            refreshMethod.invoke(gatt)
         }
     }
 
@@ -525,10 +537,16 @@ class SymphonyBleManager(private val context: Context) {
         if (adapter?.isEnabled != true || !hasBleConnectPermission()) return
         val counter = connectRetriesByAddress.computeIfAbsent(address) { AtomicInteger(0) }
         val attempt = counter.incrementAndGet()
-        if (attempt > 2) return
+        if (attempt > 4) return
+        val backoffMs = when (attempt) {
+            1 -> 650L
+            2 -> 1100L
+            3 -> 1800L
+            else -> 2600L
+        }
         DiagnosticLogger.log("BLE", "Reintento rápido #$attempt para $name($address)…")
         scope.launch {
-            delay(550L)
+            delay(backoffMs)
             if (!manuallyDisconnectedAddresses.contains(address) && nodes[address] == null) {
                 connect(address, name, resetRetries = false)
             }
@@ -588,7 +606,8 @@ class SymphonyBleManager(private val context: Context) {
                     if (st == null || st == BleConnectionStatus.CONNECTED) break
                     delay(140L)
                 }
-                delay(400L)
+                // Let controller #1's full CTRL restore finish on 12V before starting #2 GATT handshake
+                delay(1050L)
             }
         }
     }
@@ -644,7 +663,6 @@ class SymphonyBleManager(private val context: Context) {
                     }
                 }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                val wasConnecting = node.status != BleConnectionStatus.CONNECTED
                 val nodeName = node.name
                 val isErr = status != BluetoothGatt.GATT_SUCCESS && status != 0
                 DiagnosticLogger.log(
@@ -652,13 +670,13 @@ class SymphonyBleManager(private val context: Context) {
                     "$nodeName($address) DISCONNECTED status=$status",
                     isError = isErr,
                 )
-                closeNodeInternal(address)
+                closeNodeInternal(address, clearGattCache = isErr)
                 publishNodesState(
                     if (isErr) {
                         "$nodeName desconectado (código $status)"
                     } else null
                 )
-                if (wasConnecting && isErr) {
+                if (isErr) {
                     scheduleImmediateRetryIfEligible(address, nodeName)
                 }
             }
@@ -671,7 +689,7 @@ class SymphonyBleManager(private val context: Context) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 val nodeName = node.name
                 DiagnosticLogger.log("GATT", "$nodeName($address) onServicesDiscovered ERR status=$status", isError = true)
-                closeNodeInternal(address)
+                closeNodeInternal(address, clearGattCache = true)
                 publishNodesState("Error GATT en $nodeName ($status)")
                 scheduleImmediateRetryIfEligible(address, nodeName)
                 return
@@ -832,7 +850,7 @@ class SymphonyBleManager(private val context: Context) {
                             // Phase 2: wait per-node WS281x strip latch AND global 0x7E RF air-gap between controllers
                             val hasFootwells = diffed.any { it.second.size > 1 && it.second[1] != null }
                             if (hasFootwells) {
-                                val footwellRfGapMs = if (stable) 135L else 85L
+                                val footwellRfGapMs = if (stable) 115L else 75L
                                 for ((i, entry) in diffed.withIndex()) {
                                     if (!isActive) break
                                     val (node, toSend) = entry
@@ -860,14 +878,14 @@ class SymphonyBleManager(private val context: Context) {
                         }
                     }
                 } else if (lastPowerOn) {
-                    // Alternating staggered 0x7E footwell keepalive (1500ms global separation between
-                    // controllers so sibling 433MHz/2.4GHz door RF bridges never collide on the air),
-                    // plus periodic 0x7E-only wake/brightness re-arm in case a sub-box booted late.
+                    // Alternating staggered 0x7E color-only keepalive (900ms global separation between
+                    // controllers so sibling 433MHz/2.4GHz door RF bridges never collide on the air).
+                    // Never emit 7E 04 04 01 / 7E 04 01 here: repeated power/dimmer commands glitch sub-zones.
                     val lastTarget = lastDispatchedTarget.get()
                     if (lastTarget != null) {
                         val now = SystemClock.elapsedRealtime()
-                        val globalStaggerMs = 1500L
-                        val perNodePeriodMs = 3200L
+                        val globalStaggerMs = 900L
+                        val perNodePeriodMs = 2400L
                         if ((now - lastGlobalFootwellTxElapsedMs) >= globalStaggerMs) {
                             val staleNode = nodes.values
                                 .filter {
@@ -897,24 +915,8 @@ class SymphonyBleManager(private val context: Context) {
                                 )
                                 val footwellPkt = packets.lastOrNull()
                                 if (footwellPkt != null && footwellPkt.isNotEmpty() && footwellPkt[0] == 0x7E.toByte()) {
-                                    val cycle = staleNode.footwellKeepaliveCycle
-                                    if (prof == ProtocolProfile.LEDCAR_01 && (cycle == 0 || cycle % 4 == 0)) {
-                                        val wake7E = LedProtocol.buildPowerPackets(prof, true)
-                                            .lastOrNull { it.isNotEmpty() && it[0] == 0x7E.toByte() }
-                                        val br7E = LedProtocol.buildBrightnessPackets(prof, lastHwBrightness)
-                                            .lastOrNull { it.isNotEmpty() && it[0] == 0x7E.toByte() }
-                                        if (wake7E != null) {
-                                            writeBytesSerialized(staleNode, wake7E, note = "KEEPALIVE-7E-WAKE")
-                                            delay(125L)
-                                        }
-                                        if (br7E != null) {
-                                            writeBytesSerialized(staleNode, br7E, note = "KEEPALIVE-7E-BR")
-                                            delay(125L)
-                                        }
-                                    }
                                     writeBytesSerialized(staleNode, footwellPkt, note = "KEEPALIVE-7E")
                                     val doneElapsed = SystemClock.elapsedRealtime()
-                                    staleNode.footwellKeepaliveCycle = cycle + 1
                                     staleNode.lastFootwellKeepaliveMs = doneElapsed
                                     lastGlobalFootwellTxElapsedMs = doneElapsed
                                 }
@@ -974,8 +976,10 @@ class SymphonyBleManager(private val context: Context) {
             val profile = effectiveProfileFor(node)
             val order = effectiveColorOrderFor(node, defaultColorOrder)
             node.lastSentPackets = null
-            node.footwellKeepaliveCycle = 0
-            node.lastFootwellKeepaliveMs = if (powerOn) restoreNow + (idx * 1500L) else 0L
+            node.consecutiveWriteFailures = 0
+            node.consecutiveNoCb = 0
+            node.hasSeenWriteCallback = false
+            node.lastFootwellKeepaliveMs = if (powerOn) restoreNow + (idx * 900L) else 0L
 
             LedProtocol.buildPowerPackets(profile, powerOn).forEach { pkt ->
                 controlChannel.trySend(node.address to pkt)
@@ -1166,6 +1170,13 @@ class SymphonyBleManager(private val context: Context) {
                 node.lastTxHex = hex
                 val elapsed = (doneAt - start).coerceAtLeast(1L)
                 val ok = cbResult != false
+                if (cbResult == true) {
+                    node.hasSeenWriteCallback = true
+                    node.consecutiveNoCb = 0
+                    node.consecutiveWriteFailures = 0
+                } else if (cbResult == null && node.hasSeenWriteCallback) {
+                    node.consecutiveNoCb++
+                }
                 DiagnosticLogger.logTx(
                     deviceName = node.name,
                     address = node.address.takeLast(5),
@@ -1190,13 +1201,28 @@ class SymphonyBleManager(private val context: Context) {
                         )
                     }
                 }
-                if (cbResult == null || !ok) {
-                    // Back off briefly if stack missed write callback so dual BLE RX buffers recover
+                if (!ok || node.consecutiveNoCb >= 6) {
+                    if (!ok) {
+                        node.consecutiveWriteFailures++
+                    }
+                    if (node.consecutiveWriteFailures >= 3 || node.consecutiveNoCb >= 6) {
+                        val addr = node.address
+                        val nName = node.name
+                        val reason = if (node.consecutiveNoCb >= 6) "NO_CB x6" else "3 fallos"
+                        DiagnosticLogger.log("GATT", "$nName($addr) enlace 12V caído ($reason) -> reconectando", isError = true)
+                        closeNodeInternal(addr, clearGattCache = true)
+                        publishNodesState("$nName reiniciando enlace…")
+                        scheduleImmediateRetryIfEligible(addr, nName)
+                    } else {
+                        delay(35L)
+                    }
+                } else if (cbResult == null) {
                     delay(35L)
                 }
                 return ok
             } else {
                 node.pendingWrite = null
+                node.consecutiveWriteFailures++
                 val elapsed = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
                 DiagnosticLogger.logTx(
                     deviceName = node.name,
@@ -1208,6 +1234,14 @@ class SymphonyBleManager(private val context: Context) {
                     statusOk = false,
                     note = "$note(QUEUE_FAIL)",
                 )
+                if (node.consecutiveWriteFailures >= 3) {
+                    val addr = node.address
+                    val nName = node.name
+                    DiagnosticLogger.log("GATT", "$nName($addr) enlace 12V caído (QUEUE_FAIL x3) -> reconectando", isError = true)
+                    closeNodeInternal(addr, clearGattCache = true)
+                    publishNodesState("$nName reiniciando enlace…")
+                    scheduleImmediateRetryIfEligible(addr, nName)
+                }
                 return false
             }
         }
