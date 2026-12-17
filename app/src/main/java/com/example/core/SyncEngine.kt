@@ -301,10 +301,6 @@ class SyncEngine(
                             pureLedCalibration = saved.pureLedCalibration,
                             stripBalancePercent = saved.stripBalancePercent,
                         )
-                        delay(340L)
-                        if (saved.powerOn) {
-                            bleManager.forceRefreshLive()
-                        }
                     }
                     syncForegroundServiceState()
                 }
@@ -384,7 +380,7 @@ class SyncEngine(
             val steps = if (aggressiveCarStart) {
                 listOf(2200L, 3500L, 5000L, 7000L, 10_000L, 12_000L)
             } else {
-                listOf(4000L, 6000L, 9000L, 12_000L)
+                listOf(2000L, 3000L, 4500L, 7000L, 10_000L)
             }
             var stepIdx = 0
             while (isActive) {

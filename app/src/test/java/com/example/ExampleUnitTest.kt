@@ -53,12 +53,10 @@ class ExampleUnitTest {
     fun `ledcar 01 power packets send 7B and non-locking 7E wake and off frames`() {
         val onPackets = LedProtocol.buildPowerPackets(ProtocolProfile.LEDCAR_01, on = true)
         val offPackets = LedProtocol.buildPowerPackets(ProtocolProfile.LEDCAR_01, on = false)
-        assertEquals(3, onPackets.size)
+        assertEquals(2, onPackets.size)
         assertEquals(0x03.toByte(), onPackets[0][3]) // 7B ON
         assertEquals(0x7E.toByte(), onPackets[1][0])
         assertEquals(0xF0.toByte(), onPackets[1][3]) // 7E wake F0
-        assertEquals(0x7E.toByte(), onPackets[2][0])
-        assertEquals(0x01.toByte(), onPackets[2][3]) // 7E wake 01
 
         assertEquals(4, offPackets.size)
         assertEquals(0x7B.toByte(), offPackets[0][0])

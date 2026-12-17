@@ -85,7 +85,6 @@ object LedProtocol {
         val power7EList = if (on) {
             listOf(
                 byteArrayOf(0x7E, 0x04, 0x04, 0xF0.toByte(), 0x00, 0x01, 0xFF.toByte(), 0x00, 0xEF.toByte()),
-                byteArrayOf(0x7E, 0x04, 0x04, 0x01, 0x00, 0x01, 0xFF.toByte(), 0x00, 0xEF.toByte()),
             )
         } else {
             listOf(
