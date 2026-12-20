@@ -69,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.core.SyncEngine
 import com.example.data.CoverSyncStyle
 import com.example.data.PulseWaveform
 import com.example.ui.AppTab
@@ -847,10 +848,14 @@ private fun ControlConsoleColumn(
 
                 EffectSliderRow(
                     label = "Suavidad al Cambiar Color / Canción",
-                    valueLabel = when {
-                        state.prefs.colorSmoothingSpeed <= 28 -> "Seda (${state.prefs.colorSmoothingSpeed}%)"
-                        state.prefs.colorSmoothingSpeed <= 65 -> "Suave (${state.prefs.colorSmoothingSpeed}%)"
-                        else -> "Directo (${state.prefs.colorSmoothingSpeed}%)"
+                    valueLabel = run {
+                        val secs = SyncEngine.computeTransitionDurationMs(state.prefs.colorSmoothingSpeed) / 1000f
+                        val fmt = String.format(java.util.Locale.US, "%.1fs", secs)
+                        when {
+                            state.prefs.colorSmoothingSpeed <= 30 -> "Seda · $fmt"
+                            state.prefs.colorSmoothingSpeed <= 65 -> "Suave · $fmt"
+                            else -> "Rápido · $fmt"
+                        }
                     },
                     value = state.prefs.colorSmoothingSpeed.toFloat(),
                     range = 5f..100f,

@@ -6,6 +6,7 @@ import java.io.InputStream
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -521,6 +522,68 @@ object AlbumPaletteExtractor {
         val lowA = hsvToRgb(hsvA[0], hsvA[1], hsvA[2] * minDipFraction)
         val lowB = hsvToRgb(hsvB[0], hsvB[1], hsvB[2] * minDipFraction)
         return lerpRgb(lowA, lowB, crossU)
+    }
+
+    data class VelvetBlendResult(
+        val pureColorArgb: Int,
+        val brightnessFactor: Float,
+    )
+
+    /**
+     * Single-envelope velvet fade for car LED transitions (zero double-dimming and zero flashing):
+     * - Gently dims brightness DOWN while holding the outgoing hue,
+     * - Crossfades smoothly through the dim valley (40%..60% for distant hues, HSV glide for close hues),
+     * - Gently blooms brightness UP in the incoming hue.
+     */
+    fun blendWithVelvetFade(
+        startArgb: Int,
+        endArgb: Int,
+        fraction: Float,
+        closeMinBrightness: Float = 0.50f,
+        distantMinBrightness: Float = 0.16f,
+    ): VelvetBlendResult {
+        val t = fraction.coerceIn(0f, 1f)
+        if (t <= 0f) return VelvetBlendResult(startArgb, 1f)
+        if (t >= 1f) return VelvetBlendResult(endArgb, 1f)
+        if (startArgb == endArgb) return VelvetBlendResult(endArgb, 1f)
+
+        val hsvA = FloatArray(3)
+        val hsvB = FloatArray(3)
+        rgbToHsv((startArgb shr 16) and 0xFF, (startArgb shr 8) and 0xFF, startArgb and 0xFF, hsvA)
+        rgbToHsv((endArgb shr 16) and 0xFF, (endArgb shr 8) and 0xFF, endArgb and 0xFF, hsvB)
+
+        val isAchromatic = hsvA[1] < 0.16f || hsvB[1] < 0.16f || hsvA[2] < 0.08f || hsvB[2] < 0.08f
+        val hueDist = if (isAchromatic) 180f else hueDistanceDegrees(hsvA[0], hsvB[0])
+        val isCloseHue = !isAchromatic && hueDist <= 48f
+
+        // Raised-cosine dip bell widened slightly around the trough so the LED spends multiple
+        // BLE frames calmly dimmed during the color crossover instead of snapping.
+        val rawBell = ((1.0 - cos(t * 2.0 * PI)) * 0.5).toFloat().coerceIn(0f, 1f)
+        val shapedBell = rawBell.pow(0.75f)
+        val minBright = (if (isCloseHue) closeMinBrightness else distantMinBrightness).coerceIn(0.08f, 1f)
+        val brightnessFactor = (1f - (1f - minBright) * shapedBell).coerceIn(minBright, 1f)
+
+        val pureColor = when {
+            isAchromatic -> lerpRgb(startArgb, endArgb, t)
+            isCloseHue -> {
+                val eased = ((1.0 - cos(t * PI)) * 0.5).toFloat().coerceIn(0f, 1f)
+                var deltaH = hsvB[0] - hsvA[0]
+                if (deltaH > 180f) deltaH -= 360f
+                if (deltaH < -180f) deltaH += 360f
+                val h = ((hsvA[0] + deltaH * eased) % 360f + 360f) % 360f
+                val s = (hsvA[1] + (hsvB[1] - hsvA[1]) * eased).coerceIn(0f, 1f)
+                val v = (hsvA[2] + (hsvB[2] - hsvA[2]) * eased).coerceIn(0f, 1f)
+                hsvToRgb(h, s, v)
+            }
+            t <= 0.40f -> startArgb
+            t >= 0.60f -> endArgb
+            else -> {
+                val crossU = ((t - 0.40f) / 0.20f).coerceIn(0f, 1f)
+                val crossEased = ((1.0 - cos(crossU * PI)) * 0.5).toFloat().coerceIn(0f, 1f)
+                lerpRgb(startArgb, endArgb, crossEased)
+            }
+        }
+        return VelvetBlendResult(pureColorArgb = pureColor, brightnessFactor = brightnessFactor)
     }
 
     fun rgbToHsv(r: Int, g: Int, b: Int, out: FloatArray) {

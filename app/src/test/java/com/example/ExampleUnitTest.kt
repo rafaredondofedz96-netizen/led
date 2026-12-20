@@ -573,4 +573,38 @@ class ExampleUnitTest {
             )
         )
     }
+
+    @Test
+    fun `blendWithVelvetFade dims smoothly on distant and close hues without alien jumps`() {
+        val blue = 0xFF001EFF.toInt()
+        val red = 0xFFFF000C.toInt()
+
+        val early = AlbumPaletteExtractor.blendWithVelvetFade(blue, red, 0.25f)
+        assertEquals("Early phase holds pure outgoing blue", blue, early.pureColorArgb)
+        assertTrue("Early phase begins dimming gently (${early.brightnessFactor})", early.brightnessFactor < 0.70f)
+
+        val mid = AlbumPaletteExtractor.blendWithVelvetFade(blue, red, 0.50f)
+        assertTrue("Midpoint dips deeply to hide crossover (${mid.brightnessFactor})", mid.brightnessFactor <= 0.18f)
+
+        val late = AlbumPaletteExtractor.blendWithVelvetFade(blue, red, 0.75f)
+        assertEquals("Late phase blooms pure incoming red", red, late.pureColorArgb)
+        assertTrue("Late phase rises cleanly back up (${late.brightnessFactor})", late.brightnessFactor in 0.45f..0.75f)
+
+        // Close hues still glide gently with a mild velvet brightness dip
+        val orange = 0xFFFF6200.toInt()
+        val closeMid = AlbumPaletteExtractor.blendWithVelvetFade(red, orange, 0.50f)
+        assertTrue("Close hue midpoint dips gently (${closeMid.brightnessFactor})", closeMid.brightnessFactor in 0.48f..0.52f)
+        assertEquals(255, (closeMid.pureColorArgb shr 16) and 0xFF)
+        assertTrue("Close red->orange glides green cleanly", ((closeMid.pureColorArgb shr 8) and 0xFF) in 35..65)
+    }
+
+    @Test
+    fun `computeTransitionDurationMs enforces 3s minimum for smooth dual controller fades`() {
+        val fastest = com.example.core.SyncEngine.computeTransitionDurationMs(100)
+        val mid = com.example.core.SyncEngine.computeTransitionDurationMs(50)
+        val slowest = com.example.core.SyncEngine.computeTransitionDurationMs(5)
+        assertEquals(3000f, fastest, 1f)
+        assertTrue("Midpoint smoothing should be calm (~5.6s): $mid", mid in 5300f..6000f)
+        assertEquals(8200f, slowest, 1f)
+    }
 }

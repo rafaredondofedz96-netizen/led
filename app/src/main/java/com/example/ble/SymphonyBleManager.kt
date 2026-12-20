@@ -151,6 +151,11 @@ class SymphonyBleManager(private val context: Context) {
     private val nodes = ConcurrentHashMap<String, BleNode>()
     private val manuallyDisconnectedAddresses = ConcurrentHashMap.newKeySet<String>()
     private val connectRetriesByAddress = ConcurrentHashMap<String, AtomicInteger>()
+    private val consecutiveTimeoutsByAddress = ConcurrentHashMap<String, AtomicInteger>()
+    private val scanMissesByAddress = ConcurrentHashMap<String, AtomicInteger>()
+    private val scannedDevicesCache = ConcurrentHashMap<String, BluetoothDevice>()
+    private val scannedRssiCache = ConcurrentHashMap<String, Int>()
+    private val pendingCloseReadyElapsedMs = ConcurrentHashMap<String, Long>()
     private val deviceProfileOverrides = ConcurrentHashMap<String, ProtocolProfile>()
     private val deviceColorOrderOverrides = ConcurrentHashMap<String, ColorOrder>()
 
@@ -161,6 +166,7 @@ class SymphonyBleManager(private val context: Context) {
     private val lastDispatchedTarget = AtomicReference<LiveColorTarget?>(null)
     private val liveSignalChannel = Channel<Unit>(capacity = Channel.CONFLATED)
     private val forceResendLive = AtomicBoolean(false)
+    private val isReconnectScanning = AtomicBoolean(false)
     private var dispatchJob: Job? = null
     private var scanJob: Job? = null
 
@@ -338,6 +344,9 @@ class SymphonyBleManager(private val context: Context) {
         @SuppressLint("MissingPermission")
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val device = result.device ?: return
+            val addrKey = device.address.uppercase()
+            scannedDevicesCache[addrKey] = device
+            scannedRssiCache[addrKey] = result.rssi
             val name = result.scanRecord?.deviceName ?: device.name ?: "Dispositivo BLE"
             val upper = name.uppercase()
             val isLikelyLed = ledKeywords.any { upper.contains(it) }
@@ -424,7 +433,12 @@ class SymphonyBleManager(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    fun connect(address: String, displayName: String? = null, resetRetries: Boolean = true) {
+    fun connect(
+        address: String,
+        displayName: String? = null,
+        resetRetries: Boolean = true,
+        preferAutoConnect: Boolean = false,
+    ) {
         refreshAdapterState()
         val bt = adapter
         if (bt == null || !bt.isEnabled) {
@@ -451,17 +465,23 @@ class SymphonyBleManager(private val context: Context) {
 
         if (resetRetries) {
             connectRetriesByAddress[address] = AtomicInteger(0)
+            consecutiveTimeoutsByAddress.remove(address)
+            scanMissesByAddress.remove(address)
         }
         manuallyDisconnectedAddresses.remove(address)
-        closeNodeInternal(address)
+        closeNodeInternal(address, immediateClose = true)
 
-        val device: BluetoothDevice = try {
+        val addrKey = address.uppercase()
+        val cachedDevice = scannedDevicesCache[addrKey]
+        val device: BluetoothDevice = cachedDevice ?: try {
             bt.getRemoteDevice(address)
         } catch (_: IllegalArgumentException) {
             _state.update { it.copy(statusMessage = "Dirección MAC inválida") }
             return
         }
 
+        val rssiNote = scannedRssiCache[addrKey]?.let { " rssi=${it}dBm" }.orEmpty()
+        val modeLabel = if (preferAutoConnect) "AUTO" else "DIRECT"
         val name = displayName ?: runCatching { device.name }.getOrNull() ?: "LEDCAR"
         val node = BleNode(
             address = address,
@@ -470,23 +490,37 @@ class SymphonyBleManager(private val context: Context) {
             detectedProfile = LedProtocol.detectProfile(name, null),
         )
         nodes[address] = node
-        DiagnosticLogger.log("BLE", "Conectando GATT a $name($address)…")
+        DiagnosticLogger.log("BLE", "Conectando GATT($modeLabel) a $name($address)$rssiNote…")
         publishNodesState()
 
         val callback = createGattCallback(address)
         node.gatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+            device.connectGatt(context, preferAutoConnect, callback, BluetoothDevice.TRANSPORT_LE)
         } else {
-            device.connectGatt(context, false, callback)
+            device.connectGatt(context, preferAutoConnect, callback)
         }
+        val timeoutMs = if (preferAutoConnect) 15_000L else 9_500L
         node.connectTimeoutJob = scope.launch {
-            delay(10_000L)
+            delay(timeoutMs)
             val current = nodes[address]
             if (current === node && current.status != BleConnectionStatus.CONNECTED) {
-                DiagnosticLogger.log("BLE", "Timeout conexión $name($address) 10s", isError = true)
-                closeNodeInternal(address, clearGattCache = true)
-                publishNodesState()
-                scheduleImmediateRetryIfEligible(address, name)
+                val connState = runCatching {
+                    bluetoothManager?.getConnectionState(device, BluetoothProfile.GATT)
+                }.getOrNull() ?: -1
+                val timeouts = consecutiveTimeoutsByAddress
+                    .computeIfAbsent(address) { AtomicInteger(0) }
+                    .incrementAndGet()
+                DiagnosticLogger.log(
+                    "BLE",
+                    "Timeout conexión($modeLabel #$timeouts) $name($address) ${timeoutMs / 1000}s connState=$connState",
+                    isError = true,
+                )
+                closeNodeInternal(address, clearGattCache = true, immediateClose = false)
+                publishNodesState("$name sin respuesta ($modeLabel)")
+                // Avoid endless tight timeout storms: let scan-first reconnectJob handle retries after 2 misses
+                if (timeouts <= 1) {
+                    scheduleImmediateRetryIfEligible(address, name, allowAutoConnectFallback = false)
+                }
             }
         }
     }
@@ -494,7 +528,9 @@ class SymphonyBleManager(private val context: Context) {
     fun disconnect(address: String) {
         manuallyDisconnectedAddresses.add(address)
         connectRetriesByAddress.remove(address)
-        closeNodeInternal(address)
+        consecutiveTimeoutsByAddress.remove(address)
+        scanMissesByAddress.remove(address)
+        closeNodeInternal(address, immediateClose = true)
         publishNodesState()
     }
 
@@ -502,13 +538,19 @@ class SymphonyBleManager(private val context: Context) {
         nodes.keys.toList().forEach { addr ->
             manuallyDisconnectedAddresses.add(addr)
             connectRetriesByAddress.remove(addr)
-            closeNodeInternal(addr)
+            consecutiveTimeoutsByAddress.remove(addr)
+            scanMissesByAddress.remove(addr)
+            closeNodeInternal(addr, immediateClose = true)
         }
         publishNodesState()
     }
 
     @SuppressLint("MissingPermission")
-    private fun closeNodeInternal(address: String, clearGattCache: Boolean = false) {
+    private fun closeNodeInternal(
+        address: String,
+        clearGattCache: Boolean = false,
+        immediateClose: Boolean = false,
+    ) {
         val node = nodes.remove(address) ?: return
         node.connectTimeoutJob?.cancel()
         node.connectTimeoutJob = null
@@ -520,12 +562,28 @@ class SymphonyBleManager(private val context: Context) {
         val oldGatt = node.gatt
         node.gatt = null
         if (oldGatt != null && hasBleConnectPermission()) {
-            runCatching {
-                oldGatt.disconnect()
-                if (clearGattCache) {
-                    refreshGattCache(oldGatt)
+            if (immediateClose) {
+                runCatching {
+                    oldGatt.disconnect()
+                    if (clearGattCache) {
+                        refreshGattCache(oldGatt)
+                    }
+                    oldGatt.close()
                 }
-                oldGatt.close()
+            } else {
+                // On Android 10 Unisoc (TS10), calling close() 0.1ms after disconnect() can wedge clientIf.
+                // Give the stack ~220ms to release the link before refresh()+close().
+                val readyAt = SystemClock.elapsedRealtime() + 280L
+                pendingCloseReadyElapsedMs[address] = readyAt
+                runCatching { oldGatt.disconnect() }
+                scope.launch {
+                    delay(140L)
+                    if (clearGattCache) {
+                        runCatching { refreshGattCache(oldGatt) }
+                    }
+                    delay(80L)
+                    runCatching { oldGatt.close() }
+                }
             }
         }
     }
@@ -537,24 +595,38 @@ class SymphonyBleManager(private val context: Context) {
         }
     }
 
-    private fun scheduleImmediateRetryIfEligible(address: String, name: String) {
+    private fun isAnyHandshakeInProgress(): Boolean =
+        isReconnectScanning.get() || nodes.values.any {
+            it.status == BleConnectionStatus.CONNECTING ||
+                it.status == BleConnectionStatus.DISCOVERING
+        }
+
+    private suspend fun awaitPendingCloseIfNeeded(address: String) {
+        val readyAt = pendingCloseReadyElapsedMs[address] ?: return
+        val waitMs = (readyAt - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+        if (waitMs > 0L) {
+            delay(waitMs)
+        }
+    }
+
+    private fun scheduleImmediateRetryIfEligible(
+        address: String,
+        name: String,
+        allowAutoConnectFallback: Boolean = false,
+    ) {
         if (manuallyDisconnectedAddresses.contains(address)) return
         if (adapter?.isEnabled != true || !hasBleConnectPermission()) return
         val counter = connectRetriesByAddress.computeIfAbsent(address) { AtomicInteger(0) }
         val attempt = counter.incrementAndGet()
-        if (attempt > 4) return
-        val backoffMs = when (attempt) {
-            1 -> 650L
-            2 -> 1100L
-            3 -> 1800L
-            else -> 2600L
-        }
+        if (attempt > 2) return
+        val backoffMs = if (attempt == 1) 1400L else 2800L
         DiagnosticLogger.log("BLE", "Reintento rápido #$attempt para $name($address)…")
         scope.launch {
             delay(backoffMs)
-            // Wait up to 2.5s if a sibling controller is mid-handshake to prevent TS10 GATT 133 collisions
+            awaitPendingCloseIfNeeded(address)
+            // Wait up to 3.0s if a sibling controller is mid-handshake to prevent TS10 GATT 133 collisions
             var waited = 0L
-            while (waited < 2500L && nodes.any { (addr, n) ->
+            while (waited < 3000L && nodes.any { (addr, n) ->
                     addr != address && (n.status == BleConnectionStatus.CONNECTING || n.status == BleConnectionStatus.DISCOVERING)
                 }
             ) {
@@ -562,59 +634,150 @@ class SymphonyBleManager(private val context: Context) {
                 waited += 180L
             }
             if (!manuallyDisconnectedAddresses.contains(address) && nodes[address] == null) {
-                connect(address, name, resetRetries = false)
+                val useAuto = allowAutoConnectFallback && (consecutiveTimeoutsByAddress[address]?.get() ?: 0) >= 2
+                connect(address, name, resetRetries = false, preferAutoConnect = useAuto)
             }
         }
     }
 
     /**
-     * Quick BLE advertisement warmup scan for TS10 car head units waking from sleep:
-     * populates the Unisoc/Realtek BLE stack address cache so connectGatt succeeds reliably.
+     * Targeted low-latency scan for TS10 car head units:
+     * caches fresh ScanResult.device handles & RSSI, stops early once all pending addresses appear,
+     * and pauses sibling keepalives while scanning so the single BLE radio is uncontested.
      */
     @SuppressLint("MissingPermission")
-    suspend fun warmupScanBeforeReconnect(durationMs: Long = 1600L) {
-        val bt = adapter ?: return
-        if (!bt.isEnabled || !hasBleScanPermission() || _state.value.isScanning) return
-        // Avoid scanning while any controller is mid-handshake to prevent GATT 133 collisions
+    suspend fun warmupScanBeforeReconnect(
+        durationMs: Long = 1800L,
+        targetAddresses: Set<String> = emptySet(),
+    ): Set<String> {
+        val bt = adapter ?: return emptySet()
+        if (!bt.isEnabled || !hasBleScanPermission() || _state.value.isScanning) return emptySet()
         if (nodes.values.any {
                 it.status == BleConnectionStatus.CONNECTING ||
                     it.status == BleConnectionStatus.DISCOVERING
             }
         ) {
-            return
+            return emptySet()
         }
-        val scanner = bt.bluetoothLeScanner ?: return
+        val scanner = bt.bluetoothLeScanner ?: return emptySet()
+        val normalizedTargets = targetAddresses.map { it.uppercase() }.toSet()
+        val found = ConcurrentHashMap.newKeySet<String>()
+        val targetCallback = object : ScanCallback() {
+            @SuppressLint("MissingPermission")
+            override fun onScanResult(callbackType: Int, result: ScanResult) {
+                val device = result.device ?: return
+                val addrKey = device.address.uppercase()
+                scannedDevicesCache[addrKey] = device
+                scannedRssiCache[addrKey] = result.rssi
+                if (normalizedTargets.isEmpty() || addrKey in normalizedTargets) {
+                    found.add(addrKey)
+                }
+                val name = result.scanRecord?.deviceName ?: device.name ?: "Dispositivo BLE"
+                val entry = ScannedBleDevice(
+                    address = device.address,
+                    name = name,
+                    rssi = result.rssi,
+                    isLikelyLedController = ledKeywords.any { name.uppercase().contains(it) },
+                )
+                synchronized(discoveredMap) {
+                    discoveredMap[device.address] = entry
+                }
+            }
+        }
+
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
             .build()
-        val started = runCatching {
-            scanner.startScan(null, settings, scanCallback)
-            true
-        }.getOrDefault(false)
-        if (!started) return
-        delay(durationMs)
-        runCatching { scanner.stopScan(scanCallback) }
+        isReconnectScanning.set(true)
+        try {
+            val started = runCatching {
+                scanner.startScan(null, settings, targetCallback)
+                true
+            }.getOrDefault(false)
+            if (!started) return emptySet()
+
+            val deadline = SystemClock.elapsedRealtime() + durationMs
+            while (SystemClock.elapsedRealtime() < deadline) {
+                if (normalizedTargets.isNotEmpty() && found.containsAll(normalizedTargets)) {
+                    break
+                }
+                delay(120L)
+            }
+            runCatching { scanner.stopScan(targetCallback) }
+        } finally {
+            isReconnectScanning.set(false)
+        }
+        return found.toSet()
     }
 
     /**
      * Serializes controller connections via connectSequenceMutex so dual LEDCAR-01 nodes
      * finish GATT service discovery one-by-one without radio collisions or GATT 133 failures.
+     * When fromAutoReconnect = true, uses scan-first gating so an offline/wedged controller
+     * never triggers an endless blind 10s connectGatt timeout storm.
      */
-    suspend fun connectSavedBatchSequential(devices: List<Pair<String, String>>, warmupMs: Long = 1600L) {
+    suspend fun connectSavedBatchSequential(
+        devices: List<Pair<String, String>>,
+        warmupMs: Long = 1800L,
+        fromAutoReconnect: Boolean = false,
+    ) {
         if (devices.isEmpty()) return
         connectSequenceMutex.withLock {
-            val needAny = devices.any { (addr, _) ->
+            val pending = devices.filter { (addr, _) ->
                 !manuallyDisconnectedAddresses.contains(addr) && nodes[addr] == null
             }
-            if (!needAny) return@withLock
-            warmupScanBeforeReconnect(warmupMs)
-            delay(180L)
-            for ((address, displayName) in devices) {
+            if (pending.isEmpty()) return@withLock
+
+            val scanDuration = if (fromAutoReconnect) maxOf(warmupMs, 2400L) else warmupMs
+            val targetSet = pending.map { it.first.uppercase() }.toSet()
+            val foundSet = warmupScanBeforeReconnect(scanDuration, targetSet)
+            delay(200L)
+
+            for ((address, displayName) in pending) {
                 if (manuallyDisconnectedAddresses.contains(address)) continue
                 val existing = nodes[address]
                 if (existing != null && existing.status == BleConnectionStatus.CONNECTED) continue
-                connect(address, displayName, resetRetries = true)
-                val deadline = SystemClock.elapsedRealtime() + 9000L
+
+                val addrKey = address.uppercase()
+                val seenInScan = addrKey in foundSet
+                if (seenInScan) {
+                    scanMissesByAddress.remove(address)
+                    val rssi = scannedRssiCache[addrKey]
+                    DiagnosticLogger.log("BLE", "Scan vio $displayName($address) rssi=${rssi ?: "?"}dBm")
+                } else if (fromAutoReconnect) {
+                    val misses = scanMissesByAddress
+                        .computeIfAbsent(address) { AtomicInteger(0) }
+                        .incrementAndGet()
+                    // Only attempt 1 blind direct connect every 3rd scan miss in case the chip hides adv packets
+                    val shouldBlindProbe = (misses % 3 == 0)
+                    DiagnosticLogger.log(
+                        "BLE",
+                        if (shouldBlindProbe) {
+                            "$displayName($address) no visto en scan (#$misses) -> prueba directa"
+                        } else {
+                            "$displayName($address) no visto en scan (#$misses) -> esperando señal"
+                        },
+                    )
+                    if (!shouldBlindProbe) {
+                        _state.update {
+                            it.copy(statusMessage = "Buscando $displayName (sin señal BLE aún)…")
+                        }
+                        continue
+                    }
+                }
+
+                awaitPendingCloseIfNeeded(address)
+                val timeoutsSoFar = consecutiveTimeoutsByAddress[address]?.get() ?: 0
+                val useAutoConnect = fromAutoReconnect && seenInScan && timeoutsSoFar >= 2 && (timeoutsSoFar % 2 == 0)
+
+                connect(
+                    address = address,
+                    displayName = displayName,
+                    resetRetries = !fromAutoReconnect,
+                    preferAutoConnect = useAutoConnect,
+                )
+                val maxWait = if (useAutoConnect) 15_500L else 10_000L
+                val deadline = SystemClock.elapsedRealtime() + maxWait
                 while (SystemClock.elapsedRealtime() < deadline) {
                     val st = nodes[address]?.status
                     if (st == null || st == BleConnectionStatus.CONNECTED) break
@@ -741,6 +904,8 @@ class SymphonyBleManager(private val context: Context) {
             node.connectTimeoutJob?.cancel()
             node.connectTimeoutJob = null
             connectRetriesByAddress.remove(address)
+            consecutiveTimeoutsByAddress.remove(address)
+            scanMissesByAddress.remove(address)
             node.writeChar = chosen
             node.footwellChar = secondaryFootwell
             node.activeCharUuid = uuidStr
@@ -910,7 +1075,7 @@ class SymphonyBleManager(private val context: Context) {
                             continue
                         }
                     }
-                } else if (lastPowerOn) {
+                } else if (lastPowerOn && !isAnyHandshakeInProgress()) {
                     val lastTarget = lastDispatchedTarget.get()
                     if (lastTarget != null) {
                         val now = SystemClock.elapsedRealtime()
@@ -1389,6 +1554,6 @@ class SymphonyBleManager(private val context: Context) {
     fun shutdown() {
         stopScan()
         dispatchJob?.cancel()
-        nodes.keys.toList().forEach { closeNodeInternal(it) }
+        nodes.keys.toList().forEach { closeNodeInternal(it, immediateClose = true) }
     }
 }

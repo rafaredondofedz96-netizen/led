@@ -378,9 +378,9 @@ class SyncEngine(
         }
         reconnectJob = scope.launch {
             val steps = if (aggressiveCarStart) {
-                listOf(2200L, 3500L, 5000L, 7000L, 10_000L, 12_000L)
+                listOf(2500L, 4000L, 6000L, 8000L, 10_000L, 12_000L)
             } else {
-                listOf(2000L, 3000L, 4500L, 7000L, 10_000L)
+                listOf(3500L, 5000L, 7000L, 10_000L, 12_000L)
             }
             var stepIdx = 0
             while (isActive) {
@@ -407,7 +407,11 @@ class SyncEngine(
                     .map { it.address to it.name }
                 if (pending.isEmpty()) break
 
-                bleManager.connectSavedBatchSequential(pending, warmupMs = 1500L)
+                bleManager.connectSavedBatchSequential(
+                    devices = pending,
+                    warmupMs = 2400L,
+                    fromAutoReconnect = true,
+                )
             }
         }
     }
@@ -558,35 +562,67 @@ class SyncEngine(
         val selectedArgb: Int,
     )
 
-    private fun computeStyleColor(
+    private data class StyleColorFrame(
+        val pureColorArgb: Int,
+        val transitionFadeFactor: Float,
+    )
+
+    private fun computeStyleFrame(
         spec: SongColorSpec,
         style: CoverSyncStyle,
         phase: Float,
         flowThreeColors: Boolean,
-    ): Int = when (style) {
-        CoverSyncStyle.LATIDO, CoverSyncStyle.FIJO -> spec.selectedArgb
+        flowPulseDepthPercent: Int,
+    ): StyleColorFrame = when (style) {
+        CoverSyncStyle.LATIDO, CoverSyncStyle.FIJO -> StyleColorFrame(spec.selectedArgb, 1f)
         CoverSyncStyle.FLUJO_SUAVE -> {
+            // Gently dip intensity around every color switch in Flujo Suave to avoid harsh jumps.
+            // Respects flowPulseDepth == 0 by keeping a subtle 22% minimum softening on distant hues.
+            val depthNorm = (flowPulseDepthPercent / 100f).coerceIn(0f, 0.72f)
+            val closeFloor = (1f - depthNorm * 0.60f).coerceIn(0.45f, 1f)
+            val distantFloor = if (depthNorm <= 0f) 0.35f else (1f - depthNorm * 1.15f).coerceIn(0.18f, 0.65f)
             if (flowThreeColors) {
                 val seg = (phase * 3f) % 3f
                 val idx = seg.toInt()
-                val localT = ((1.0 - cos((seg - idx) * PI)) * 0.5).toFloat()
-                when (idx) {
-                    0 -> AlbumPaletteExtractor.lerpNeonClean(spec.primaryArgb, spec.secondaryArgb, localT)
-                    1 -> AlbumPaletteExtractor.lerpNeonClean(spec.secondaryArgb, spec.accentArgb, localT)
-                    else -> AlbumPaletteExtractor.lerpNeonClean(spec.accentArgb, spec.primaryArgb, localT)
+                val localT = (seg - idx).coerceIn(0f, 1f)
+                val (a, b) = when (idx) {
+                    0 -> spec.primaryArgb to spec.secondaryArgb
+                    1 -> spec.secondaryArgb to spec.accentArgb
+                    else -> spec.accentArgb to spec.primaryArgb
                 }
+                val blend = AlbumPaletteExtractor.blendWithVelvetFade(
+                    startArgb = a,
+                    endArgb = b,
+                    fraction = localT,
+                    closeMinBrightness = closeFloor,
+                    distantMinBrightness = distantFloor,
+                )
+                StyleColorFrame(blend.pureColorArgb, blend.brightnessFactor)
             } else {
-                val wave2 = ((1.0 - cos(phase * 2.0 * PI)) * 0.5).toFloat()
-                AlbumPaletteExtractor.lerpNeonClean(spec.primaryArgb, spec.secondaryArgb, wave2)
+                val seg = (phase * 2f) % 2f
+                val localT = (seg - seg.toInt()).coerceIn(0f, 1f)
+                val (a, b) = if (seg.toInt() == 0) {
+                    spec.primaryArgb to spec.secondaryArgb
+                } else {
+                    spec.secondaryArgb to spec.primaryArgb
+                }
+                val blend = AlbumPaletteExtractor.blendWithVelvetFade(
+                    startArgb = a,
+                    endArgb = b,
+                    fraction = localT,
+                    closeMinBrightness = closeFloor,
+                    distantMinBrightness = distantFloor,
+                )
+                StyleColorFrame(blend.pureColorArgb, blend.brightnessFactor)
             }
         }
     }
 
     /**
      * Silky-smooth deterministic color-transition & Latido/Flujo engine:
-     * - Computes old song output (fromSpec) and new song output (toSpec) at 100% purity, then
-     *   blends ONCE via lerpNeonClean during song changes (no nested double-dimming or random hues).
-     * - Ultra-stable RF timing avoids controller #2 packet starvation on long WS281x strips.
+     * - Fades intensity DOWN -> swaps color smoothly in the dim valley -> fades intensity UP
+     *   during song/color changes and Flujo Suave transitions (single brightness envelope, zero flashes).
+     * - Minimum transition duration (>= 3.0s) guarantees 7-20 BLE frames even at 100% slider speed.
      */
     private fun startCoverAnimationLoop() {
         animationJob?.cancel()
@@ -652,17 +688,13 @@ class SyncEngine(
                 }
 
                 if (targetSpec != toSpec) {
-                    val prevEased = if (transitionProgress >= 1f) {
-                        1f
-                    } else {
-                        ((1.0 - cos(transitionProgress * PI)) * 0.5).toFloat().coerceIn(0f, 1f)
-                    }
+                    val prevEased = transitionProgress.coerceIn(0f, 1f)
                     fromSpec = if (transitionProgress < 1f && fromSpec != toSpec) {
                         SongColorSpec(
-                            primaryArgb = AlbumPaletteExtractor.lerpNeonClean(fromSpec.primaryArgb, toSpec.primaryArgb, prevEased),
-                            secondaryArgb = AlbumPaletteExtractor.lerpNeonClean(fromSpec.secondaryArgb, toSpec.secondaryArgb, prevEased),
-                            accentArgb = AlbumPaletteExtractor.lerpNeonClean(fromSpec.accentArgb, toSpec.accentArgb, prevEased),
-                            selectedArgb = AlbumPaletteExtractor.lerpNeonClean(fromSpec.selectedArgb, toSpec.selectedArgb, prevEased),
+                            primaryArgb = AlbumPaletteExtractor.blendWithVelvetFade(fromSpec.primaryArgb, toSpec.primaryArgb, prevEased).pureColorArgb,
+                            secondaryArgb = AlbumPaletteExtractor.blendWithVelvetFade(fromSpec.secondaryArgb, toSpec.secondaryArgb, prevEased).pureColorArgb,
+                            accentArgb = AlbumPaletteExtractor.blendWithVelvetFade(fromSpec.accentArgb, toSpec.accentArgb, prevEased).pureColorArgb,
+                            selectedArgb = AlbumPaletteExtractor.blendWithVelvetFade(fromSpec.selectedArgb, toSpec.selectedArgb, prevEased).pureColorArgb,
                         )
                     } else {
                         toSpec
@@ -672,20 +704,17 @@ class SyncEngine(
                 }
 
                 if (transitionProgress < 1f) {
-                    val smoothNorm = ((100 - saved.colorSmoothingSpeed.coerceIn(5, 100)) / 95f).coerceIn(0f, 1f)
-                    val durationMs = 950f + smoothNorm.pow(1.1f) * 5250f
-                    transitionProgress = (transitionProgress + (dtMs / durationMs)).coerceIn(0f, 1f)
+                    val durationMs = computeTransitionDurationMs(saved.colorSmoothingSpeed)
+                    // Cap dt step so temporary coroutine/BLE stalls never jump the transition forward
+                    val transitionDtMs = dtMs.coerceAtMost(220L)
+                    transitionProgress = (transitionProgress + (transitionDtMs / durationMs)).coerceIn(0f, 1f)
                 }
-                val easedT = if (transitionProgress >= 1f) {
-                    1f
-                } else {
-                    ((1.0 - cos(transitionProgress * PI)) * 0.5).toFloat().coerceIn(0f, 1f)
-                }
+                val easedT = transitionProgress.coerceIn(0f, 1f)
 
                 val isIdleFijo = saved.coverSyncStyle == CoverSyncStyle.FIJO && transitionProgress >= 1f
                 val stepMs = when {
                     isIdleFijo -> 220L
-                    saved.coverSyncStyle == CoverSyncStyle.FIJO -> 120L
+                    saved.coverSyncStyle == CoverSyncStyle.FIJO -> 125L
                     saved.coverSyncStyle == CoverSyncStyle.LATIDO && saved.ultraStableLongStrips -> 155L
                     saved.coverSyncStyle == CoverSyncStyle.LATIDO -> 110L
                     saved.ultraStableLongStrips -> 165L
@@ -719,15 +748,34 @@ class SyncEngine(
                     phase = effectivePhase
                 }
 
-                val toColor = computeStyleColor(toSpec, saved.coverSyncStyle, effectivePhase, saved.flowThreeColors)
-                val outPrimary = if (easedT >= 1f || fromSpec == toSpec) {
-                    toColor
+                val toFrame = computeStyleFrame(
+                    spec = toSpec,
+                    style = saved.coverSyncStyle,
+                    phase = effectivePhase,
+                    flowThreeColors = saved.flowThreeColors,
+                    flowPulseDepthPercent = saved.flowPulseDepth,
+                )
+                val (outPrimary, songFadeFactor) = if (easedT >= 1f || fromSpec == toSpec) {
+                    toFrame.pureColorArgb to 1f
                 } else {
-                    val fromColor = computeStyleColor(fromSpec, saved.coverSyncStyle, effectivePhase, saved.flowThreeColors)
-                    AlbumPaletteExtractor.lerpNeonClean(fromColor, toColor, easedT)
+                    val fromFrame = computeStyleFrame(
+                        spec = fromSpec,
+                        style = saved.coverSyncStyle,
+                        phase = effectivePhase,
+                        flowThreeColors = saved.flowThreeColors,
+                        flowPulseDepthPercent = saved.flowPulseDepth,
+                    )
+                    val velvet = AlbumPaletteExtractor.blendWithVelvetFade(
+                        startArgb = fromFrame.pureColorArgb,
+                        endArgb = toFrame.pureColorArgb,
+                        fraction = easedT,
+                        closeMinBrightness = 0.50f,
+                        distantMinBrightness = 0.16f,
+                    )
+                    velvet.pureColorArgb to velvet.brightnessFactor
                 }
 
-                val outBrightness = when (saved.coverSyncStyle) {
+                val baseBrightness = when (saved.coverSyncStyle) {
                     CoverSyncStyle.LATIDO -> {
                         val envelope = computePulseEnvelope(
                             phase = effectivePhase,
@@ -745,13 +793,19 @@ class SyncEngine(
                     }
 
                     CoverSyncStyle.FLUJO_SUAVE -> {
-                        val breathDepth = (saved.flowPulseDepth / 100f).coerceIn(0f, 0.65f)
-                        val waveB = ((1.0 - cos(effectivePhase * 2.0 * PI)) * 0.5).toFloat()
-                        val factor = 1f - breathDepth + (breathDepth * waveB)
-                        (maxBrightness * factor).coerceIn(10f.coerceAtMost(maxBrightness), 100f)
+                        (maxBrightness * toFrame.transitionFadeFactor).coerceIn(10f.coerceAtMost(maxBrightness), 100f)
                     }
 
                     CoverSyncStyle.FIJO -> maxBrightness
+                }
+
+                // Single unified fade factor during song/color changes (avoids double-dimming by
+                // taking the smoother minimum envelope instead of multiplying two deep dips together).
+                val outBrightness = if (songFadeFactor < 1f) {
+                    val fadedTarget = (maxBrightness * songFadeFactor).coerceIn(10f.coerceAtMost(maxBrightness), 100f)
+                    minOf(baseBrightness, fadedTarget)
+                } else {
+                    baseBrightness
                 }
 
                 val minBrInt = if (saved.coverSyncStyle == CoverSyncStyle.LATIDO && isZeroFloor) 0 else 10
@@ -803,8 +857,8 @@ class SyncEngine(
                 val cyclesPerSec = when (saved.coverSyncStyle) {
                     CoverSyncStyle.LATIDO -> 0.08f + speedNorm.pow(1.55f) * 0.54f
                     CoverSyncStyle.FLUJO_SUAVE -> {
-                        val baseHz = 0.016f + speedNorm.pow(1.65f) * 0.204f
-                        if (saved.flowThreeColors) baseHz * 0.85f else baseHz
+                        val baseHz = 0.012f + speedNorm.pow(1.75f) * 0.140f
+                        if (saved.flowThreeColors) baseHz * 0.80f else baseHz
                     }
                     CoverSyncStyle.FIJO -> 0.04f
                 }
@@ -1886,6 +1940,18 @@ class SyncEngine(
             }
             _updateState.value = UpdateCheckState.Checking
             _updateState.value = GitHubUpdateChecker.checkLatestRelease(rawRepo)
+        }
+    }
+
+    companion object {
+        /**
+         * Maps the user smoothing slider (5..100, higher = faster) to transition duration in ms.
+         * Enforces a >= 3.0s floor so dual-controller BLE frames (~400ms cycle) always render a
+         * calm fade-down -> swap -> fade-up instead of snapping in 2-3 frames.
+         */
+        fun computeTransitionDurationMs(colorSmoothingSpeed: Int): Float {
+            val smoothNorm = ((100 - colorSmoothingSpeed.coerceIn(5, 100)) / 95f).coerceIn(0f, 1f)
+            return 3000f + smoothNorm.pow(1.05f) * 5200f
         }
     }
 }
