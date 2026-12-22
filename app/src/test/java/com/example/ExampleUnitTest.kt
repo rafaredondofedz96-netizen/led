@@ -607,4 +607,32 @@ class ExampleUnitTest {
         assertTrue("Midpoint smoothing should be calm (~5.6s): $mid", mid in 5300f..6000f)
         assertEquals(8200f, slowest, 1f)
     }
+
+    @Test
+    fun `ts10 color inspector prioritizes color apps and filters manifest and settings keys`() {
+        val colorScore = com.example.core.Ts10ColorInspector.scoreCandidatePackage("com.tw.color", "Color")
+        val carSettingScore = com.example.core.Ts10ColorInspector.scoreCandidatePackage("com.ts.MainUI", "CarSetting")
+        val chromeScore = com.example.core.Ts10ColorInspector.scoreCandidatePackage("com.android.chrome", "Chrome")
+        val selfScore = com.example.core.Ts10ColorInspector.scoreCandidatePackage("com.aistudio.symphonysync.kvrxmp", "Color")
+        assertTrue("com.tw.color should score highest ($colorScore)", colorScore >= 20)
+        assertTrue("com.ts.MainUI should be detected ($carSettingScore)", carSettingScore > 0)
+        assertEquals(0, chromeScore)
+        assertEquals(0, selfScore)
+
+        assertTrue(com.example.core.Ts10ColorInspector.isInterestingSettingKey("panel_light_color"))
+        assertTrue(com.example.core.Ts10ColorInspector.isInterestingSettingKey("tw_led_rgb"))
+        assertFalse(com.example.core.Ts10ColorInspector.isInterestingSettingKey("screen_off_timeout"))
+
+        val hints = com.example.core.Ts10ColorInspector.filterManifestHintStrings(
+            listOf(
+                "http://schemas.android.com/apk/res/android",
+                "android.intent.category.LAUNCHER",
+                "com.tw.color.SET_COLOR",
+                "panel_light_color",
+                "ok",
+                "com.tw.color.SET_COLOR",
+            ),
+        )
+        assertEquals(listOf("com.tw.color.SET_COLOR", "panel_light_color"), hints)
+    }
 }

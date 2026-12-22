@@ -236,6 +236,11 @@ class SyncEngine(
             "SYNC",
             "SyncEngine iniciado (uptime=${SystemClock.elapsedRealtime()}ms efecto=${_prefs.value.coverSyncStyle.id})",
         )
+        // Temporary read-only scan for TS10 "Color" button-illumination app (remove after report).
+        scope.launch(Dispatchers.IO) {
+            delay(2500L)
+            Ts10ColorInspector.scanAndCache(appContext)
+        }
         scope.launch {
             prefsStore.prefsFlow.collectLatest { rawSaved ->
                 seedMissingLockKeysFrom(rawSaved)
@@ -1476,7 +1481,13 @@ class SyncEngine(
             "Track: ${pb.track?.title ?: "Ninguno"} (${pb.track?.id ?: "-"})",
             "BLE Controladores: $devsSummary",
         )
-        return DiagnosticLogger.buildFullReport(header)
+        val ts10Section = Ts10ColorInspector.getCachedReportSection()
+        if (ts10Section.contains("escaneando")) {
+            scope.launch(Dispatchers.IO) {
+                Ts10ColorInspector.scanAndCache(appContext)
+            }
+        }
+        return DiagnosticLogger.buildFullReport(header) + "\n" + ts10Section
     }
 
     fun clearDiagnosticLogs() {
