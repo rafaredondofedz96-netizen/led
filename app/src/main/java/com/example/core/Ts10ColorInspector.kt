@@ -1,361 +1,477 @@
 package com.example.core
 
 import android.content.Context
-import android.content.Intent
-import android.content.pm.ApplicationInfo
-import android.content.pm.PackageInfo
-import android.content.pm.PackageManager
-import android.net.Uri
-import android.os.Build
-import android.provider.Settings
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipFile
 
 /**
- * Read-only diagnostic inspector for Topway TS10 (and similar Android car head units)
- * to discover the installed "Color" button-illumination app, its exported components,
- * permissions, manifest action hints, and related Settings keys.
+ * TEMPORARY read-only diagnostic inspector for `com.tw.color` on the user's Topway TS10.
  *
- * Strictly read-only: never sends broadcasts, writes settings, or launches components.
+ * Strictly read-only:
+ * - Never loads or executes external DEX code.
+ * - Never invokes TWUtil or sends broadcasts/writes to the MCU.
+ * - Only reads public metadata + `classes.dex` string/method/class metadata inside the
+ *   installed `com.tw.color` APK so we can verify whether safe button-color sync is possible.
+ *
+ * Remove this file and its 2 call sites in `SyncEngine.kt` once the report is collected.
  */
 object Ts10ColorInspector {
 
+    private const val TARGET_PKG = "com.tw.color"
+    private const val MAX_APK_BYTES = 8L * 1024L * 1024L
+    private const val MAX_DEX_BYTES = 4 * 1024 * 1024
+
     private val cachedSection = AtomicReference<String?>(null)
 
-    private val LABEL_KEYWORDS = listOf(
-        "color", "colour", "luz", "luces", "light", "lamp", "led", "rgb", "ambient", "ilumin", "panel", "keylight",
+    private val TW_CLASS_CANDIDATES = listOf(
+        "android.tw.john.TWUtil",
+        "android.tw.TWUtil",
+        "com.tw.util.TWUtil",
+        "android.tw.john.TWService",
+        "com.tw.service.TWUtil",
     )
 
-    private val PKG_STRONG_KEYWORDS = listOf(
-        "color", "colour", "ambient", "lamp", "panelled", "keylight", "backlight",
-        "light", "led", "rgb", "tw.color", "topway.color", "carsetting", "mainui",
-    )
-
-    private val PKG_VENDOR_PREFIXES = listOf(
-        "com.tw.", "com.topway.", "com.ts.", "com.autochips.", "com.syu.", "com.fyt.", "com.xyauto.", "com.qf.",
-    )
-
-    private val SETTING_KEYWORDS = listOf(
-        "color", "colour", "rgb", "led", "light", "lamp", "panel", "illum", "backlight",
-        "key_light", "button_light", "tw_", "topway", "ts10", "mcu_", "car_led", "ambient",
-    )
-
-    private val MANIFEST_STRING_KEYWORDS = listOf(
-        "color", "colour", "light", "lamp", "led", "rgb", "panel", "illum", "ambient",
-        "backlight", "keylight", "tw.", "topway", "ts.", "mcu", "bright", "action", "intent", "set_", "save_",
-    )
-
-    private val KNOWN_PROBE_ACTIONS = listOf(
-        "com.tw.color.ACTION_SET_COLOR",
-        "com.tw.color.SET_COLOR",
-        "com.topway.color.SET_COLOR",
-        "com.topway.action.SET_COLOR",
-        "com.topway.action.PANEL_LIGHT",
-        "com.ts.MainUI.SET_COLOR",
-        "com.ts.action.SET_COLOR",
-        "com.ts.main.color",
-        "com.ts.main.action.COLOR",
-        "com.syu.ms.color",
-        "com.autochips.carsetting.COLOR",
+    private val STRING_KEYWORDS = listOf(
+        "tw", "color", "colour", "rgb", "led", "light", "lamp", "panel", "key", "illum",
+        "mcu", "action", "intent", "broadcast", "pref", "setting", "sys.", "persist.",
+        "/dev/", "/sys/", "tty", "uart", "write", "read", "send", "save", "set_", "get_",
+        "open", "service", "receiver", "binder", "aidl", "bright", "hue", "argb",
     )
 
     fun getCachedReportSection(): String {
-        return cachedSection.get() ?: "TS10 Color App: (escaneando aún... pulsa de nuevo en 2s)"
+        return cachedSection.get() ?: "TS10 Color DeepScan: (escaneando aún... pulsa de nuevo en 2s)"
     }
 
     fun clearCache() {
         cachedSection.set(null)
     }
 
-    /**
-     * Runs the full read-only scan and caches the formatted text block.
-     * Call from a background dispatcher (Dispatchers.IO).
-     */
     fun scanAndCache(context: Context): String {
         val result = buildString {
-            appendLine("--- TS10 COLOR / ILUMINACION BOTONES ---")
+            appendLine("--- TS10 COM.TW.COLOR ANALISIS ---")
             runCatching {
-                val pm = context.packageManager
-                val packages = queryInstalledPackagesSafely(pm)
-                appendLine("Paquetes visibles: ${packages.size}")
-
-                val matched = packages
-                    .mapNotNull { pi ->
-                        val ai = pi.applicationInfo ?: return@mapNotNull null
-                        val label = runCatching { pm.getApplicationLabel(ai)?.toString().orEmpty() }.getOrDefault("")
-                        val score = scoreCandidatePackage(pi.packageName.orEmpty(), label)
-                        if (score <= 0) null else Triple(score, label, pi)
-                    }
-                    .sortedWith(compareByDescending<Triple<Int, String, PackageInfo>> { it.first }.thenBy { it.third.packageName })
-                    .take(12)
-
-                if (matched.isEmpty()) {
-                    appendLine("Apps Color/Topway detectadas: 0")
-                } else {
-                    appendLine("Apps Color/Topway detectadas (${matched.size}):")
-                    var manifestInspected = 0
-                    for ((score, label, pi) in matched) {
-                        val ai = pi.applicationInfo
-                        val isSys = ai != null && ((ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0)
-                        val isUpd = ai != null && ((ai.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0)
-                        val uid = pi.sharedUserId ?: "-"
-                        val src = ai?.sourceDir ?: "-"
-                        val ver = pi.versionName ?: "-"
-                        appendLine("  * [s=$score] '$label' pkg=${pi.packageName} v=$ver sys=$isSys/$isUpd uid=$uid src=$src")
-
-                        val detailed = getDetailedPackageInfoSafely(pm, pi.packageName)
-                        if (detailed != null) {
-                            formatComponents(detailed)?.let { compLine ->
-                                appendLine("    $compLine")
-                            }
-                            if (detailed.applicationInfo?.metaData != null) {
-                                val metaKeys = detailed.applicationInfo?.metaData?.keySet()?.take(10).orEmpty()
-                                if (metaKeys.isNotEmpty()) {
-                                    appendLine("    meta=${metaKeys.joinToString(",")}")
+                // 1) Check whether Topway's framework TWUtil class is accessible (reflection read-only, no invoke)
+                val foundClasses = mutableListOf<String>()
+                for (clsName in TW_CLASS_CANDIDATES) {
+                    val cls = runCatching { Class.forName(clsName, false, context.classLoader) }.getOrNull()
+                    if (cls != null) {
+                        val methods = runCatching {
+                            cls.declaredMethods
+                                .filter { it.name in setOf("open", "start", "close", "stop", "write", "send", "addHandler", "getInstance") }
+                                .take(12)
+                                .joinToString(",") { m ->
+                                    "${m.name}(${m.parameterTypes.joinToString("/") { it.simpleName }})"
                                 }
-                            }
-                        }
-
-                        // Extract readable action/key hints from the top Color candidates' binary AndroidManifest.xml
-                        val isTopColorCandidate = score >= 6 ||
-                            pi.packageName.lowercase(Locale.US).contains("color") ||
-                            label.lowercase(Locale.US).contains("color")
-                        if (isTopColorCandidate && manifestInspected < 3 && ai?.sourceDir != null) {
-                            manifestInspected++
-                            val hints = extractManifestHintsFromApk(ai.sourceDir)
-                            if (hints.isNotEmpty()) {
-                                appendLine("    manifestHints=${hints.joinToString(" | ")}")
-                            }
-                        }
+                        }.getOrDefault("-")
+                        val ctors = runCatching {
+                            cls.declaredConstructors
+                                .take(4)
+                                .joinToString(",") { c ->
+                                    "(${c.parameterTypes.joinToString("/") { it.simpleName }})"
+                                }
+                        }.getOrDefault("-")
+                        foundClasses += "$clsName ctors=[$ctors] methods=[$methods]"
                     }
                 }
-
-                // Probe a handful of known broadcast receiver actions
-                val probeHits = mutableListOf<String>()
-                for (action in KNOWN_PROBE_ACTIONS) {
-                    val receivers = runCatching {
-                        @Suppress("DEPRECATION")
-                        pm.queryBroadcastReceivers(Intent(action), 0)
-                    }.getOrDefault(emptyList())
-                    if (receivers.isNotEmpty()) {
-                        val target = receivers.joinToString(",") { "${it.activityInfo.packageName}/${it.activityInfo.name.substringAfterLast('.')}" }
-                        probeHits += "$action->$target"
-                    }
-                }
-                if (probeHits.isNotEmpty()) {
-                    appendLine("Probe Broadcasts OK: ${probeHits.joinToString(" ; ")}")
+                if (foundClasses.isEmpty()) {
+                    appendLine("TWUtil framework: no accesible via Class.forName")
                 } else {
-                    appendLine("Probe Broadcasts conocidos: ninguno registrado")
+                    foundClasses.forEach { appendLine("TWUtil OK: $it") }
                 }
 
-                // Inspect read-only Settings.System and Settings.Global keys matching LED/color terms
-                appendLine(readMatchingSettings(context, Settings.System.CONTENT_URI, "Settings.System"))
-                appendLine(readMatchingSettings(context, Settings.Global.CONTENT_URI, "Settings.Global"))
+                // 2) Locate com.tw.color APK and read its DEX metadata (strings + classes + method refs + Color* constants)
+                val pi = runCatching {
+                    @Suppress("DEPRECATION")
+                    context.packageManager.getPackageInfo(TARGET_PKG, 0)
+                }.getOrNull()
+                val apkPath = pi?.applicationInfo?.sourceDir
+                if (apkPath.isNullOrBlank()) {
+                    appendLine("APK $TARGET_PKG: no encontrado")
+                    return@runCatching
+                }
+                val apkFile = File(apkPath)
+                appendLine("APK: $apkPath (${apkFile.length()} bytes, canRead=${apkFile.canRead()})")
+                if (!apkFile.canRead()) {
+                    appendLine("Sin permiso de lectura del APK")
+                    return@runCatching
+                }
+                if (apkFile.length() > MAX_APK_BYTES) {
+                    appendLine("APK demasiado grande (>8MB) para inspeccion rápida")
+                    return@runCatching
+                }
+
+                ZipFile(apkFile).use { zip ->
+                    val entryNames = zip.entries().asSequence().map { it.name }.toList()
+                    val dexEntries = entryNames.filter { it.endsWith(".dex") }.sorted()
+                    val libEntries = entryNames.filter { it.startsWith("lib/") }
+                    appendLine("DEX=${dexEntries.joinToString(",")} | libs=${if (libEntries.isEmpty()) "ninguna" else libEntries.take(8).joinToString(",")}")
+
+                    for (dexName in dexEntries.take(2)) {
+                        val entry = zip.getEntry(dexName) ?: continue
+                        val dexBytes = readBounded(zip, entry.name, MAX_DEX_BYTES)
+                        if (dexBytes == null) {
+                            appendLine("  [$dexName] omitido (tamaño)")
+                            continue
+                        }
+                        val summary = parseDexSummary(dexBytes)
+                        appendLine("  [$dexName] size=${dexBytes.size} strings=${summary.totalStrings} classes=${summary.totalClasses}")
+                        if (summary.ownClasses.isNotEmpty()) {
+                            appendLine("    clases=${summary.ownClasses.joinToString(",")}")
+                        }
+                        if (summary.interestingMethodRefs.isNotEmpty()) {
+                            appendLine("    metodos=${summary.interestingMethodRefs.joinToString(" | ")}")
+                        }
+                        if (summary.interestingStrings.isNotEmpty()) {
+                            appendLine("    strings=${summary.interestingStrings.joinToString(" | ")}")
+                        }
+                        if (summary.twCallsWithConsts.isNotEmpty()) {
+                            appendLine("    calls=${summary.twCallsWithConsts.joinToString(" || ")}")
+                        }
+                    }
+                }
             }.onFailure { err ->
-                appendLine("Error inspección TS10: ${err.javaClass.simpleName}: ${err.message}")
+                appendLine("Error análisis: ${err.javaClass.simpleName}: ${err.message}")
             }
-            appendLine("--- FIN TS10 COLOR ---")
+            appendLine("--- FIN TS10 COLOR ANALISIS ---")
         }.trimEnd()
 
         cachedSection.set(result)
         return result
     }
 
-    internal fun scoreCandidatePackage(packageName: String, label: String): Int {
-        val pkgLower = packageName.lowercase(Locale.US)
-        val lblLower = label.lowercase(Locale.US)
-        if (pkgLower == "com.aistudio.symphonysync.kvrxmp") return 0
+    internal data class DexSummary(
+        val totalStrings: Int = 0,
+        val totalClasses: Int = 0,
+        val ownClasses: List<String> = emptyList(),
+        val interestingMethodRefs: List<String> = emptyList(),
+        val interestingStrings: List<String> = emptyList(),
+        val twCallsWithConsts: List<String> = emptyList(),
+    )
 
-        var score = 0
-        if (lblLower == "color" || lblLower == "colour") score += 10
-        else if (LABEL_KEYWORDS.any { lblLower.contains(it) }) score += 5
-
-        if (pkgLower.contains("tw.color") || pkgLower.contains("topway.color") || pkgLower.contains("ts.color")) {
-            score += 10
-        } else if (PKG_STRONG_KEYWORDS.any { pkgLower.contains(it) }) {
-            score += 4
+    private fun readBounded(zip: ZipFile, entryName: String, maxBytes: Int): ByteArray? {
+        val entry = zip.getEntry(entryName) ?: return null
+        if (entry.size > maxBytes) return null
+        return zip.getInputStream(entry).use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) return@use null
+                out.write(buf, 0, n)
+            }
+            out.toByteArray()
         }
-
-        if (PKG_VENDOR_PREFIXES.any { pkgLower.startsWith(it) }) {
-            score += 3
-        }
-        return score
     }
 
-    internal fun isInterestingSettingKey(key: String): Boolean {
-        val lower = key.lowercase(Locale.US)
-        return SETTING_KEYWORDS.any { lower.contains(it) }
-    }
+    internal fun parseDexSummary(bytes: ByteArray): DexSummary {
+        if (bytes.size < 112) return DexSummary()
+        val magic = String(bytes, 0, 4, Charsets.US_ASCII)
+        if (magic != "dex\n") return DexSummary()
 
-    internal fun filterManifestHintStrings(rawStrings: Iterable<String>, maxCount: Int = 28): List<String> {
-        val seen = LinkedHashSet<String>()
-        for (raw in rawStrings) {
-            val s = raw.trim()
-            if (s.length !in 6..96) continue
-            if (s.startsWith("http://schemas.android.com")) continue
-            if (s.startsWith("androidx.")) continue
-            if (s.startsWith("android.intent.category.")) continue
-            if (s.startsWith("android.permission.")) continue
-            if (!s.all { it.code in 32..126 }) continue
-            val lower = s.lowercase(Locale.US)
-            val looksStructured = s.contains('.') || s.contains('_') || s.contains('/')
-            val matchesKeyword = MANIFEST_STRING_KEYWORDS.any { lower.contains(it) }
-            if (looksStructured && matchesKeyword) {
-                seen += s
-                if (seen.size >= maxCount) break
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val stringIdsSize = buf.getInt(56).coerceAtLeast(0)
+        val stringIdsOff = buf.getInt(60)
+        val typeIdsSize = buf.getInt(64).coerceAtLeast(0)
+        val typeIdsOff = buf.getInt(68)
+        val methodIdsSize = buf.getInt(88).coerceAtLeast(0)
+        val methodIdsOff = buf.getInt(92)
+        val classDefsSize = buf.getInt(96).coerceAtLeast(0)
+        val classDefsOff = buf.getInt(100)
+
+        if (stringIdsOff < 0 || stringIdsOff + stringIdsSize * 4 > bytes.size) return DexSummary()
+
+        // Read string pool safely
+        val strings = Array(stringIdsSize.coerceAtMost(20000)) { idx ->
+            val dataOff = buf.getInt(stringIdsOff + idx * 4)
+            readMutf8StringAt(bytes, dataOff)
+        }
+
+        fun getType(typeIdx: Int): String {
+            if (typeIdx < 0 || typeIdx >= typeIdsSize) return ""
+            val off = typeIdsOff + typeIdx * 4
+            if (off < 0 || off + 4 > bytes.size) return ""
+            val strIdx = buf.getInt(off)
+            return if (strIdx in strings.indices) strings[strIdx] else ""
+        }
+
+        fun getMethodDisplay(methodIdx: Int): String {
+            if (methodIdx < 0 || methodIdx >= methodIdsSize) return ""
+            val off = methodIdsOff + methodIdx * 8
+            if (off < 0 || off + 8 > bytes.size) return ""
+            val clsIdx = buf.getShort(off).toInt() and 0xFFFF
+            val nameIdx = buf.getInt(off + 4)
+            val cls = getType(clsIdx).removePrefix("L").removeSuffix(";").substringAfterLast('/')
+            val name = if (nameIdx in strings.indices) strings[nameIdx] else ""
+            return "$cls.$name"
+        }
+
+        val interestingStrings = LinkedHashSet<String>()
+        for (raw in strings) {
+            if (isInterestingDexString(raw)) {
+                interestingStrings += raw
+                if (interestingStrings.size >= 45) break
             }
         }
-        return seen.toList()
+
+        val interestingMethods = LinkedHashSet<String>()
+        if (methodIdsOff >= 0 && methodIdsOff + methodIdsSize * 8 <= bytes.size) {
+            for (i in 0 until methodIdsSize.coerceAtMost(20000)) {
+                val off = methodIdsOff + i * 8
+                val clsIdx = buf.getShort(off).toInt() and 0xFFFF
+                val nameIdx = buf.getInt(off + 4)
+                val fullCls = getType(clsIdx)
+                val name = if (nameIdx in strings.indices) strings[nameIdx] else ""
+                val lowerCls = fullCls.lowercase(Locale.US)
+                val lowerName = name.lowercase(Locale.US)
+                val match = lowerCls.contains("twutil") ||
+                    lowerCls.contains("com/tw/") ||
+                    lowerCls.contains("android/tw/") ||
+                    lowerCls.contains("systemproperties") ||
+                    lowerCls.contains("settings$") ||
+                    lowerCls.contains("sharedpreferences") ||
+                    lowerCls.contains("fileoutputstream") ||
+                    lowerCls.contains("serialport") ||
+                    (lowerCls.contains("context") && (lowerName.contains("broadcast") || lowerName.contains("service")))
+                if (match) {
+                    val shortCls = fullCls.removePrefix("L").removeSuffix(";").replace('/', '.')
+                    if (!shortCls.startsWith("com.tw.color.R$") && name != "<init>" && name != "<clinit>") {
+                        interestingMethods += "$shortCls.$name"
+                        if (interestingMethods.size >= 40) break
+                    }
+                }
+            }
+        }
+
+        val ownClasses = mutableListOf<String>()
+        val twCallsWithConsts = mutableListOf<String>()
+        if (classDefsOff >= 0 && classDefsOff + classDefsSize * 32 <= bytes.size) {
+            for (i in 0 until classDefsSize.coerceAtMost(2000)) {
+                val off = classDefsOff + i * 32
+                val clsIdx = buf.getInt(off)
+                val clsDesc = getType(clsIdx)
+                if (clsDesc.startsWith("Lcom/tw/")) {
+                    val simple = clsDesc.removePrefix("Lcom/tw/").removeSuffix(";")
+                    if (!simple.contains("/R$") && !simple.endsWith("/R") && !simple.endsWith("/BuildConfig")) {
+                        if (ownClasses.size < 25) ownClasses += simple
+                    }
+                    val classDataOff = buf.getInt(off + 24)
+                    if (classDataOff > 0 && classDataOff < bytes.size && twCallsWithConsts.size < 24) {
+                        inspectClassMethodsForTwConsts(
+                            bytes = bytes,
+                            buf = buf,
+                            classDataOff = classDataOff,
+                            ownerLabel = simple.substringAfterLast('/'),
+                            getMethodDisplay = ::getMethodDisplay,
+                            getString = { sIdx -> if (sIdx in strings.indices) strings[sIdx] else "" },
+                            out = twCallsWithConsts,
+                        )
+                    }
+                }
+            }
+        }
+
+        return DexSummary(
+            totalStrings = stringIdsSize,
+            totalClasses = classDefsSize,
+            ownClasses = ownClasses,
+            interestingMethodRefs = interestingMethods.toList(),
+            interestingStrings = interestingStrings.toList(),
+            twCallsWithConsts = twCallsWithConsts,
+        )
     }
 
     /**
-     * Extracts readable ASCII / UTF-16LE strings from AndroidManifest.xml inside a system APK.
-     * Capped at 15 MB APK size and 512 KB manifest size to stay fast and memory-safe.
+     * Reads class_data_item methods and extracts integer/string constants passed near
+     * `TWUtil.*`, `open`, `write`, `sendBroadcast`, `putInt`, or `Settings.*` invokes.
+     * Strictly read-only bytecode scan with full bounds checks.
      */
-    internal fun extractManifestHintsFromApk(apkPath: String): List<String> {
-        return runCatching {
-            val apkFile = java.io.File(apkPath)
-            if (!apkFile.exists() || !apkFile.canRead() || apkFile.length() > 15L * 1024L * 1024L) {
-                return@runCatching emptyList()
-            }
-            ZipFile(apkFile).use { zip ->
-                val entry = zip.getEntry("AndroidManifest.xml") ?: return@use emptyList()
-                if (entry.size > 512L * 1024L) return@use emptyList()
-                val bytes = zip.getInputStream(entry).use { input ->
-                    val out = ByteArrayOutputStream()
-                    val buf = ByteArray(4096)
-                    var total = 0
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        total += n
-                        if (total > 512 * 1024) break
-                        out.write(buf, 0, n)
-                    }
-                    out.toByteArray()
-                }
-                val extracted = mutableListOf<String>()
-                // Android binary XML (AXML) string pools typically use UTF-16LE, sometimes UTF-8.
-                extractUtf16LePrintableRuns(bytes, extracted)
-                extractAsciiPrintableRuns(bytes, extracted)
-                filterManifestHintStrings(extracted)
-            }
-        }.getOrDefault(emptyList())
-    }
+    private fun inspectClassMethodsForTwConsts(
+        bytes: ByteArray,
+        buf: ByteBuffer,
+        classDataOff: Int,
+        ownerLabel: String,
+        getMethodDisplay: (Int) -> String,
+        getString: (Int) -> String,
+        out: MutableList<String>,
+    ) {
+        var pos = classDataOff
+        val staticFieldsSize = readUleb128(bytes, pos).also { pos = it.second }.first
+        val instanceFieldsSize = readUleb128(bytes, pos).also { pos = it.second }.first
+        val directMethodsSize = readUleb128(bytes, pos).also { pos = it.second }.first
+        val virtualMethodsSize = readUleb128(bytes, pos).also { pos = it.second }.first
 
-    private fun extractUtf16LePrintableRuns(bytes: ByteArray, out: MutableList<String>) {
-        val sb = StringBuilder()
-        var i = 0
-        while (i + 1 < bytes.size) {
-            val lo = bytes[i].toInt() and 0xFF
-            val hi = bytes[i + 1].toInt() and 0xFF
-            if (hi == 0 && lo in 32..126) {
-                sb.append(lo.toChar())
-                i += 2
-            } else {
-                if (sb.length >= 6) out += sb.toString()
-                sb.setLength(0)
-                i += if (hi == 0 && lo == 0) 2 else 1
-            }
+        // Skip field entries (field_idx_diff, access_flags)
+        repeat((staticFieldsSize + instanceFieldsSize).coerceIn(0, 1000)) {
+            if (pos >= bytes.size) return
+            pos = readUleb128(bytes, pos).second
+            pos = readUleb128(bytes, pos).second
         }
-        if (sb.length >= 6) out += sb.toString()
-    }
 
-    private fun extractAsciiPrintableRuns(bytes: ByteArray, out: MutableList<String>) {
-        val sb = StringBuilder()
-        for (b in bytes) {
-            val c = b.toInt() and 0xFF
-            if (c in 32..126) {
-                sb.append(c.toChar())
-            } else {
-                if (sb.length >= 6) out += sb.toString()
-                sb.setLength(0)
-            }
-        }
-        if (sb.length >= 6) out += sb.toString()
-    }
-
-    @Suppress("DEPRECATION")
-    private fun queryInstalledPackagesSafely(pm: PackageManager): List<PackageInfo> {
-        return runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(0))
-            } else {
-                pm.getInstalledPackages(0)
-            }
-        }.getOrDefault(emptyList())
-    }
-
-    @Suppress("DEPRECATION")
-    private fun getDetailedPackageInfoSafely(pm: PackageManager, pkg: String): PackageInfo? {
-        val flags = PackageManager.GET_ACTIVITIES or
-            PackageManager.GET_RECEIVERS or
-            PackageManager.GET_SERVICES or
-            PackageManager.GET_PROVIDERS or
-            PackageManager.GET_META_DATA
-        return runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(flags.toLong()))
-            } else {
-                pm.getPackageInfo(pkg, flags)
-            }
-        }.getOrNull()
-    }
-
-    private fun formatComponents(pi: PackageInfo): String? {
-        val parts = mutableListOf<String>()
-        val acts = pi.activities?.filter { it.exported }.orEmpty()
-        if (acts.isNotEmpty()) {
-            parts += "act=" + acts.take(6).joinToString(",") {
-                "${it.name.substringAfterLast('.')}(perm=${it.permission ?: "NONE"})"
-            }
-        }
-        val rcvs = pi.receivers?.filter { it.exported }.orEmpty()
-        if (rcvs.isNotEmpty()) {
-            parts += "rcv=" + rcvs.take(8).joinToString(",") {
-                "${it.name.substringAfterLast('.')}(perm=${it.permission ?: "NONE"})"
-            }
-        }
-        val svcs = pi.services?.filter { it.exported }.orEmpty()
-        if (svcs.isNotEmpty()) {
-            parts += "svc=" + svcs.take(8).joinToString(",") {
-                "${it.name.substringAfterLast('.')}(perm=${it.permission ?: "NONE"})"
-            }
-        }
-        val provs = pi.providers?.filter { it.exported }.orEmpty()
-        if (provs.isNotEmpty()) {
-            parts += "prv=" + provs.take(4).joinToString(",") {
-                "${it.authority}(r=${it.readPermission ?: "NONE"},w=${it.writePermission ?: "NONE"})"
-            }
-        }
-        return if (parts.isEmpty()) "exported=ninguno" else parts.joinToString(" ; ")
-    }
-
-    private fun readMatchingSettings(context: Context, uri: Uri, label: String): String {
-        return runCatching {
-            val hits = mutableListOf<String>()
-            context.contentResolver.query(uri, arrayOf("name", "value"), null, null, null)?.use { cursor ->
-                val nameIdx = cursor.getColumnIndex("name")
-                val valIdx = cursor.getColumnIndex("value")
-                if (nameIdx < 0 || valIdx < 0) return@use
-                while (cursor.moveToNext()) {
-                    val name = cursor.getString(nameIdx) ?: continue
-                    if (isInterestingSettingKey(name)) {
-                        val value = cursor.getString(valIdx)?.take(64) ?: "null"
-                        hits += "$name=$value"
-                        if (hits.size >= 25) break
+        val scanList: (Int) -> Unit = { count ->
+            var methodIdx = 0
+            repeat(count.coerceIn(0, 500)) {
+                if (pos >= bytes.size) return@repeat
+                val idxDiff = readUleb128(bytes, pos).also { pos = it.second }.first
+                readUleb128(bytes, pos).also { pos = it.second } // access_flags
+                val codeOff = readUleb128(bytes, pos).also { pos = it.second }.first
+                methodIdx += idxDiff
+                if (codeOff > 0 && codeOff + 16 < bytes.size && out.size < 24) {
+                    val mName = getMethodDisplay(methodIdx).substringAfterLast('.')
+                    val hits = scanCodeItemForConstsAndCalls(bytes, buf, codeOff, getMethodDisplay, getString)
+                    if (hits.isNotEmpty()) {
+                        out += "$ownerLabel.$mName:{${hits.joinToString(",")}}"
                     }
                 }
             }
-            if (hits.isEmpty()) {
-                "$label (color/led): ninguno"
-            } else {
-                "$label (${hits.size}): ${hits.joinToString(" ; ")}"
-            }
-        }.getOrElse { err ->
-            "$label: error(${err.javaClass.simpleName})"
         }
+        scanList(directMethodsSize)
+        scanList(virtualMethodsSize)
+    }
+
+    private fun scanCodeItemForConstsAndCalls(
+        bytes: ByteArray,
+        buf: ByteBuffer,
+        codeOff: Int,
+        getMethodDisplay: (Int) -> String,
+        getString: (Int) -> String,
+    ): List<String> {
+        val insnsSize = buf.getInt(codeOff + 12)
+        if (insnsSize <= 0 || insnsSize > 4096) return emptyList()
+        val insnsStart = codeOff + 16
+        val insnsEnd = insnsStart + insnsSize * 2
+        if (insnsEnd > bytes.size) return emptyList()
+
+        val foundCalls = LinkedHashSet<String>()
+        val recentNums = ArrayDeque<String>()
+        val recentStrs = ArrayDeque<String>()
+        var hasInterestingCall = false
+
+        var pc = insnsStart
+        while (pc + 1 < insnsEnd) {
+            val unit0 = buf.getShort(pc).toInt() and 0xFFFF
+            val op = unit0 and 0xFF
+            when (op) {
+                // const/4 vA, #+B (11n, 1 unit)
+                0x12 -> {
+                    val rawB = (unit0 shr 12) and 0xF
+                    val signed = if (rawB >= 8) rawB - 16 else rawB
+                    if (signed != 0 && recentNums.size < 14) recentNums.addLast("$signed")
+                    pc += 2
+                }
+                // const/16 vAA, #+BBBB (21s, 2 units)
+                0x13 -> {
+                    if (pc + 4 <= insnsEnd) {
+                        val v = buf.getShort(pc + 2).toInt()
+                        if (v != 0) recentNums.addLast("0x${(v and 0xFFFF).toString(16)}")
+                        if (recentNums.size > 14) recentNums.removeFirst()
+                    }
+                    pc += 4
+                }
+                // const vAA, #+BBBBBBBB (31i, 3 units)
+                0x14 -> {
+                    if (pc + 6 <= insnsEnd) {
+                        val v = buf.getInt(pc + 2)
+                        if (v != 0) recentNums.addLast("0x${Integer.toHexString(v)}")
+                        if (recentNums.size > 14) recentNums.removeFirst()
+                    }
+                    pc += 6
+                }
+                // const/high16 (21h, 2 units)
+                0x15 -> { pc += 4 }
+                // const-string vAA, string@BBBB (21c, 2 units)
+                0x1A -> {
+                    if (pc + 4 <= insnsEnd) {
+                        val sIdx = buf.getShort(pc + 2).toInt() and 0xFFFF
+                        val s = getString(sIdx)
+                        if (isInterestingDexString(s) && recentStrs.size < 8) {
+                            recentStrs.addLast("'$s'")
+                        }
+                    }
+                    pc += 4
+                }
+                // invoke-virtual / super / direct / static / interface (35c, 3 units)
+                0x6E, 0x6F, 0x70, 0x71, 0x72,
+                0x74, 0x75, 0x76, 0x77, 0x78 -> {
+                    if (pc + 6 <= insnsEnd) {
+                        val mIdx = buf.getShort(pc + 2).toInt() and 0xFFFF
+                        val disp = getMethodDisplay(mIdx)
+                        val lower = disp.lowercase(Locale.US)
+                        if (lower.contains("twutil") ||
+                            lower.contains("write") ||
+                            lower.contains("open") ||
+                            lower.contains("broadcast") ||
+                            lower.contains("sharedpreferences") ||
+                            lower.contains("putint") ||
+                            lower.contains("getint") ||
+                            lower.contains("color") && !lower.contains("color.r") && !lower.contains("settextcolor") && !lower.contains("backgroundcolor")
+                        ) {
+                            hasInterestingCall = true
+                            foundCalls += disp
+                        }
+                    }
+                    pc += 6
+                }
+                // Standard quick opcode width skip (fallback safe step = 2 bytes)
+                0x00, 0x01, 0x04, 0x07, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x1D, 0x1E -> pc += 2
+                0x02, 0x05, 0x08, 0x16, 0x19, 0x1C, 0x1F, 0x20, 0x22, 0x23, 0x29, in 0x32..0x3D, in 0x52..0x6D -> pc += 4
+                0x03, 0x06, 0x09, 0x17, 0x1B, 0x24, 0x25, 0x26, 0x2A, 0x2B, 0x2C -> pc += 6
+                0x18 -> pc += 10
+                else -> pc += 2
+            }
+        }
+
+        if (!hasInterestingCall) return emptyList()
+        val out = mutableListOf<String>()
+        out += foundCalls.take(6)
+        if (recentNums.isNotEmpty()) out += "n=[${recentNums.distinct().take(10).joinToString(",")}]"
+        if (recentStrs.isNotEmpty()) out += "s=[${recentStrs.distinct().take(5).joinToString(",")}]"
+        return out
+    }
+
+    internal fun isInterestingDexString(raw: String): Boolean {
+        val s = raw.trim()
+        if (s.length !in 4..80) return false
+        if (!s.all { it.code in 32..126 }) return false
+        val lower = s.lowercase(Locale.US)
+        if (lower.startsWith("landroidx/") || lower.startsWith("landroid/support/")) return false
+        if (lower.startsWith("http://schemas.android.com")) return false
+        if (lower.startsWith("lcom/tw/color/r$")) return false
+        if (lower.contains("twutil")) return true
+        val looksLikeIdentifier = s.contains('.') || s.contains('_') || s.contains('/') || s.startsWith("0x")
+        return looksLikeIdentifier && STRING_KEYWORDS.any { lower.contains(it) }
+    }
+
+    private fun readMutf8StringAt(bytes: ByteArray, offset: Int): String {
+        if (offset <= 0 || offset >= bytes.size) return ""
+        return runCatching {
+            val (_, dataStart) = readUleb128(bytes, offset)
+            var end = dataStart
+            val limit = (dataStart + 256).coerceAtMost(bytes.size)
+            while (end < limit && bytes[end].toInt() != 0) end++
+            String(bytes, dataStart, end - dataStart, Charsets.UTF_8)
+        }.getOrDefault("")
+    }
+
+    private fun readUleb128(bytes: ByteArray, start: Int): Pair<Int, Int> {
+        var result = 0
+        var shift = 0
+        var pos = start
+        var count = 0
+        while (pos < bytes.size && count < 5) {
+            val b = bytes[pos++].toInt() and 0xFF
+            result = result or ((b and 0x7F) shl shift)
+            if ((b and 0x80) == 0) break
+            shift += 7
+            count++
+        }
+        return result to pos
     }
 }
