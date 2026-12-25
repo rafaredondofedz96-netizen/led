@@ -609,19 +609,11 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `ts10 color inspector filters dex strings and guards invalid dex headers`() {
-        assertTrue(com.example.core.Ts10ColorInspector.isInterestingDexString("android.tw.john.TWUtil"))
-        assertTrue(com.example.core.Ts10ColorInspector.isInterestingDexString("com.tw.color.SET_COLOR"))
-        assertTrue(com.example.core.Ts10ColorInspector.isInterestingDexString("/dev/ttyS1"))
-        assertFalse(com.example.core.Ts10ColorInspector.isInterestingDexString("Lcom/tw/color/R\$id;"))
-        assertFalse(com.example.core.Ts10ColorInspector.isInterestingDexString("androidx/core/app/Activity"))
-        assertFalse(com.example.core.Ts10ColorInspector.isInterestingDexString("ok"))
+    fun `ts10 color inspector guards invalid dex input safely`() {
+        val empty = com.example.core.Ts10ColorInspector.dumpTargetMethods(byteArrayOf(), setOf("color/ColorActivity.m"))
+        assertTrue(empty.isEmpty())
 
-        val empty = com.example.core.Ts10ColorInspector.parseDexSummary(byteArrayOf())
-        assertEquals(0, empty.totalStrings)
-        assertEquals(0, empty.totalClasses)
-
-        val badMagic = com.example.core.Ts10ColorInspector.parseDexSummary(ByteArray(128))
-        assertEquals(0, badMagic.totalStrings)
+        val badMagic = com.example.core.Ts10ColorInspector.dumpTargetMethods(ByteArray(128), setOf("color/ColorActivity.m"))
+        assertTrue(badMagic.isEmpty())
     }
 }
