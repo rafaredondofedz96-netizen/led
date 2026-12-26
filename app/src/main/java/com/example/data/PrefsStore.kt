@@ -100,6 +100,7 @@ data class SavedAppPrefs(
     val autoOpenOnCarStart: Boolean = true,
     val autoMinimizeAfterCarConnect: Boolean = true,
     val autoEnableBluetooth: Boolean = true,
+    val syncRadioButtonColor: Boolean = true,
     val githubRepo: String = "",
 ) {
     val hasSpotifyCredentials: Boolean
@@ -153,6 +154,7 @@ class PrefsStore(context: Context) {
         val AUTO_OPEN_ON_CAR_START = booleanPreferencesKey("auto_open_on_car_start")
         val AUTO_MINIMIZE_AFTER_CONNECT = booleanPreferencesKey("auto_minimize_after_connect")
         val AUTO_ENABLE_BLUETOOTH = booleanPreferencesKey("auto_enable_bluetooth")
+        val SYNC_RADIO_BUTTON_COLOR = booleanPreferencesKey("sync_radio_button_color")
         val GITHUB_REPO = stringPreferencesKey("github_repo")
     }
 
@@ -229,6 +231,7 @@ class PrefsStore(context: Context) {
             autoOpenOnCarStart = p[Keys.AUTO_OPEN_ON_CAR_START] ?: true,
             autoMinimizeAfterCarConnect = p[Keys.AUTO_MINIMIZE_AFTER_CONNECT] ?: true,
             autoEnableBluetooth = p[Keys.AUTO_ENABLE_BLUETOOTH] ?: true,
+            syncRadioButtonColor = p[Keys.SYNC_RADIO_BUTTON_COLOR] ?: true,
             githubRepo = p[Keys.GITHUB_REPO] ?: "",
         )
     }
@@ -448,6 +451,10 @@ class PrefsStore(context: Context) {
 
     suspend fun setAutoEnableBluetooth(enabled: Boolean) {
         dataStore.edit { it[Keys.AUTO_ENABLE_BLUETOOTH] = enabled }
+    }
+
+    suspend fun setSyncRadioButtonColor(enabled: Boolean) {
+        dataStore.edit { it[Keys.SYNC_RADIO_BUTTON_COLOR] = enabled }
     }
 
     suspend fun saveGithubRepo(repo: String) {

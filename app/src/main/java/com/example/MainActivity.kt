@@ -589,6 +589,7 @@ private fun ActiveTabContent(
             onToggleAutoOpenOnCarStart = viewModel::setAutoOpenOnCarStart,
             onToggleAutoMinimizeAfterConnect = viewModel::setAutoMinimizeAfterCarConnect,
             onToggleAutoEnableBluetooth = viewModel::setAutoEnableBluetooth,
+            onToggleSyncRadioButtonColor = viewModel::setSyncRadioButtonColor,
             onEnableBluetoothNow = onEnableBluetoothNow,
             onRequestOverlayPermission = onRequestOverlayPermission,
             onRequestBatteryExemption = onRequestBatteryExemption,

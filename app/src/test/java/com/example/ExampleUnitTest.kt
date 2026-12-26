@@ -609,11 +609,23 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `ts10 color inspector guards invalid dex input safely`() {
-        val empty = com.example.core.Ts10ColorInspector.dumpTargetMethods(byteArrayOf(), setOf("color/ColorActivity.m"))
-        assertTrue(empty.isEmpty())
+    fun `ts10 panel led controller formats exact 0x00rrggbb payload and throttles safely`() {
+        assertEquals("0x00ff006e", com.example.core.Ts10PanelLedController.formatSysfsColor(0xFFFF006E.toInt()))
+        assertEquals("0x0000aeff", com.example.core.Ts10PanelLedController.formatSysfsColor(0xFF00AEFF.toInt()))
+        // Avoid Topway's 0x00FFFFFF -> 0x0078B4D2 sky-blue sentinel
+        assertEquals("0x00fefefe", com.example.core.Ts10PanelLedController.formatSysfsColor(0xFFFFFFFF.toInt()))
 
-        val badMagic = com.example.core.Ts10ColorInspector.dumpTargetMethods(ByteArray(128), setOf("color/ColorActivity.m"))
-        assertTrue(badMagic.isEmpty())
+        // First write always allowed
+        assertTrue(com.example.core.Ts10PanelLedController.shouldWriteColor(0x00FF0000, -1, 0L, force = false))
+        // Identical color never re-written
+        assertFalse(com.example.core.Ts10PanelLedController.shouldWriteColor(0x00FF0000, 0x00FF0000, 5000L, force = true))
+        // Smooth updates throttled under 700ms
+        assertFalse(com.example.core.Ts10PanelLedController.shouldWriteColor(0x0000FF00, 0x00FF0000, 300L, force = false))
+        assertTrue(com.example.core.Ts10PanelLedController.shouldWriteColor(0x0000FF00, 0x00FF0000, 750L, force = false))
+        // Tiny delta skipped until final-settle window (2x interval)
+        assertFalse(com.example.core.Ts10PanelLedController.shouldWriteColor(0x00FE0000, 0x00FF0000, 750L, force = false))
+        assertTrue(com.example.core.Ts10PanelLedController.shouldWriteColor(0x00FE0000, 0x00FF0000, 1500L, force = false))
+        // Explicit user tap (force=true) allowed after 180ms
+        assertTrue(com.example.core.Ts10PanelLedController.shouldWriteColor(0x000000FF, 0x00FF0000, 200L, force = true))
     }
 }

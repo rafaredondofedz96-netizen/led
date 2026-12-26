@@ -74,6 +74,7 @@ fun BluetoothScreen(
     onToggleAutoOpenOnCarStart: (Boolean) -> Unit,
     onToggleAutoMinimizeAfterConnect: (Boolean) -> Unit,
     onToggleAutoEnableBluetooth: (Boolean) -> Unit,
+    onToggleSyncRadioButtonColor: (Boolean) -> Unit,
     onEnableBluetoothNow: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onRequestBatteryExemption: () -> Unit,
@@ -109,6 +110,7 @@ fun BluetoothScreen(
                     onToggleAutoOpenOnCarStart = onToggleAutoOpenOnCarStart,
                     onToggleAutoMinimizeAfterConnect = onToggleAutoMinimizeAfterConnect,
                     onToggleAutoEnableBluetooth = onToggleAutoEnableBluetooth,
+                    onToggleSyncRadioButtonColor = onToggleSyncRadioButtonColor,
                     onEnableBluetoothNow = onEnableBluetoothNow,
                 )
                 Ts10AutoStartPermissionsCard(
@@ -177,6 +179,7 @@ fun BluetoothScreen(
                 onToggleAutoOpenOnCarStart = onToggleAutoOpenOnCarStart,
                 onToggleAutoMinimizeAfterConnect = onToggleAutoMinimizeAfterConnect,
                 onToggleAutoEnableBluetooth = onToggleAutoEnableBluetooth,
+                onToggleSyncRadioButtonColor = onToggleSyncRadioButtonColor,
                 onEnableBluetoothNow = onEnableBluetoothNow,
             )
             DiagnosticReporterCard(
@@ -234,6 +237,7 @@ private fun ConnectionStatusCard(
     onToggleAutoOpenOnCarStart: (Boolean) -> Unit,
     onToggleAutoMinimizeAfterConnect: (Boolean) -> Unit,
     onToggleAutoEnableBluetooth: (Boolean) -> Unit,
+    onToggleSyncRadioButtonColor: (Boolean) -> Unit,
     onEnableBluetoothNow: () -> Unit,
 ) {
     val ble = state.ble
@@ -470,6 +474,34 @@ private fun ConnectionStatusCard(
                     checked = state.prefs.autoMinimizeAfterCarConnect,
                     onCheckedChange = onToggleAutoMinimizeAfterConnect,
                     modifier = Modifier.testTag("ble_autominimize_switch"),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Botones de la radio a juego (TS10)",
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                    Text(
+                        text = if (state.playback.isRadioButtonLedSupported) {
+                            "Iluminación de botones sincronizada con el color de la canción"
+                        } else {
+                            "No detectado en este dispositivo (solo radios TS10 compatibles)"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (state.playback.isRadioButtonLedSupported) SpotifyGreen else TextSecondary,
+                    )
+                }
+                Switch(
+                    checked = state.prefs.syncRadioButtonColor,
+                    onCheckedChange = onToggleSyncRadioButtonColor,
+                    enabled = state.playback.isRadioButtonLedSupported || state.prefs.syncRadioButtonColor,
+                    modifier = Modifier.testTag("ts10_radio_led_sync_switch"),
                 )
             }
 

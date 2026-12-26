@@ -63,6 +63,7 @@ data class LivePlaybackState(
     val isAuthBusy: Boolean = false,
     val authFeedback: String? = null,
     val authError: String? = null,
+    val isRadioButtonLedSupported: Boolean = false,
 )
 
 class SyncEngine(
@@ -185,6 +186,9 @@ class SyncEngine(
             autoEnableBluetooth = if (lp.contains("auto_enable_bt")) {
                 lp.getBoolean("auto_enable_bt", base.autoEnableBluetooth)
             } else base.autoEnableBluetooth,
+            syncRadioButtonColor = if (lp.contains("sync_radio_button_color")) {
+                lp.getBoolean("sync_radio_button_color", base.syncRadioButtonColor)
+            } else base.syncRadioButtonColor,
             pureLedCalibration = if (lp.contains("pure_led_cal")) {
                 lp.getBoolean("pure_led_cal", base.pureLedCalibration)
             } else base.pureLedCalibration,
@@ -228,6 +232,9 @@ class SyncEngine(
         if (!lp.contains("auto_minimize_after_connect")) {
             editor.putBoolean("auto_minimize_after_connect", saved.autoMinimizeAfterCarConnect); dirty = true
         }
+        if (!lp.contains("sync_radio_button_color")) {
+            editor.putBoolean("sync_radio_button_color", saved.syncRadioButtonColor); dirty = true
+        }
         if (dirty) editor.apply()
     }
 
@@ -236,10 +243,17 @@ class SyncEngine(
             "SYNC",
             "SyncEngine iniciado (uptime=${SystemClock.elapsedRealtime()}ms efecto=${_prefs.value.coverSyncStyle.id})",
         )
-        // Temporary read-only scan for TS10 "Color" button-illumination app (remove after report).
+        // Probe /sys/class/tw/misc/led support off the main thread for TS10 radio button sync.
         scope.launch(Dispatchers.IO) {
-            delay(2500L)
-            Ts10ColorInspector.scanAndCache(appContext)
+            val supported = Ts10PanelLedController.isSupported(forceRecheck = true)
+            _playback.update { it.copy(isRadioButtonLedSupported = supported) }
+            if (supported) {
+                val cur = _prefs.value
+                if (cur.powerOn && cur.syncRadioButtonColor) {
+                    val color = if (cur.syncEnabled) _playback.value.liveLedArgb else cur.manualColorArgb
+                    Ts10PanelLedController.applyColorAsync(scope, color, force = true, note = "BOOT")
+                }
+            }
         }
         scope.launch {
             prefsStore.prefsFlow.collectLatest { rawSaved ->
@@ -854,6 +868,11 @@ class SyncEngine(
                     )
                 } else if (connectedNow == 0) {
                     lastConnectedCount = 0
+                }
+
+                // Sync pure vibrant song color (never dimmed by beat/cabin brightness) to TS10 radio buttons.
+                if (saved.powerOn && saved.syncRadioButtonColor) {
+                    Ts10PanelLedController.applyColorAsync(scope, outPrimary, force = false, note = "SYNC")
                 }
 
                 val dtSec = dtMs / 1000f
@@ -1473,21 +1492,16 @@ class SyncEngine(
 
         val palStr = "P=${hex6(pb.palette.primaryArgb)} S=${hex6(pb.palette.secondaryArgb)} A=${hex6(pb.palette.accentArgb)} slot=${pb.activePaletteSlot}"
         val bpmStr = pb.detectedBpm?.let { "${it.roundToInt()}BPM(${pb.beatSourceLabel ?: "-"})" } ?: "sin-BPM"
+        val radioLedSummary = Ts10PanelLedController.diagnosticSummary(saved.syncRadioButtonColor)
         val header = listOf(
-            "TS10 Permisos: BT_ON=${ble.isBluetoothEnabled} Overlay=$hasOverlay SinAhorro=$isNoBattery SysBind=$hasSysBind AutoOpen=${saved.autoOpenOnCarStart} AutoMin=${saved.autoMinimizeAfterCarConnect}",
+            "TS10 Permisos: BT_ON=${ble.isBluetoothEnabled} Overlay=$hasOverlay SinAhorro=$isNoBattery SysBind=$hasSysBind AutoOpen=${saved.autoOpenOnCarStart} AutoMin=${saved.autoMinimizeAfterCarConnect} RadioLED=$radioLedSummary",
             "Estado LED: power=${saved.powerOn} sync=${saved.syncEnabled} modo=${saved.coverSyncStyle.id} onda=${saved.pulseWaveform.id} beatSync=${saved.syncBeatToMusic}(half=${saved.beatHalfTime}) $bpmStr",
             "Ajustes: brillo=${saved.brightness}% minPulso=${saved.pulseMinBrightness}% vel=${saved.transitionSpeed} suavColor=${saved.colorSmoothingSpeed} pureCal=${saved.pureLedCalibration} balTiras=${saved.stripBalancePercent}% ultraEstable=${saved.ultraStableLongStrips}",
             "Color vivo: ${hex6(pb.liveLedArgb)} @ ${pb.liveBrightnessPercent}% | Paleta: $palStr",
             "Track: ${pb.track?.title ?: "Ninguno"} (${pb.track?.id ?: "-"})",
             "BLE Controladores: $devsSummary",
         )
-        val ts10Section = Ts10ColorInspector.getCachedReportSection()
-        if (ts10Section.contains("escaneando")) {
-            scope.launch(Dispatchers.IO) {
-                Ts10ColorInspector.scanAndCache(appContext)
-            }
-        }
-        return DiagnosticLogger.buildFullReport(header) + "\n" + ts10Section
+        return DiagnosticLogger.buildFullReport(header)
     }
 
     fun clearDiagnosticLogs() {
@@ -1695,6 +1709,9 @@ class SyncEngine(
                 delay(360L)
             }
             val updatedSaved = _prefs.value
+            if (updatedSaved.syncRadioButtonColor) {
+                Ts10PanelLedController.applyColorAsync(scope, argb, force = true, note = "MANUAL")
+            }
             if (animationJob?.isActive != true) {
                 _playback.update { it.copy(liveLedArgb = argb, liveBrightnessPercent = updatedSaved.brightness) }
                 sendColorWithPrefs(argb, updatedSaved)
@@ -1809,6 +1826,20 @@ class SyncEngine(
             prefsStore.setAutoEnableBluetooth(enabled)
             if (enabled) {
                 bleManager.tryAutoEnableBluetooth()
+            }
+        }
+    }
+
+    fun setSyncRadioButtonColor(enabled: Boolean) {
+        lockPrefs.edit().putBoolean("sync_radio_button_color", enabled).commit()
+        _prefs.update { it.copy(syncRadioButtonColor = enabled) }
+        DiagnosticLogger.log("TS10-LED", "Sincronizar botones de la radio -> $enabled")
+        scope.launch {
+            prefsStore.setSyncRadioButtonColor(enabled)
+            val saved = _prefs.value
+            if (enabled && saved.powerOn) {
+                val color = if (saved.syncEnabled) _playback.value.liveLedArgb else saved.manualColorArgb
+                Ts10PanelLedController.applyColorAsync(scope, color, force = true, note = "TOGGLE")
             }
         }
     }
