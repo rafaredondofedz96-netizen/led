@@ -950,7 +950,7 @@ class SymphonyBleManager(private val context: Context) {
             while (isActive) {
                 val stable = ultraStableLongStrips
                 val ctrlGapMs = if (stable) 165L else 95L
-                val interControllerGapMs = if (stable) 28L else 18L
+                val interControllerGapMs = if (stable) 45L else 24L
                 val sameNodePhaseMinMs = if (stable) 200L else 115L
                 val postBatchCooldownMs = if (stable) 190L else 100L
 
@@ -1133,8 +1133,8 @@ class SymphonyBleManager(private val context: Context) {
                         // 2) Quiet-air 0x7B long-strip self-heal keepalive (4.6s per controller, strictly
                         // isolated >= 700ms from any 0x7E RF burst so tail LEDs never stay glitched in Fijo mode).
                         if (
-                            (now - lastGlobalFootwellTxElapsedMs) >= 700L &&
-                            (now - lastGlobalStripTxElapsedMs) >= 1400L
+                            (now - lastGlobalFootwellTxElapsedMs) >= 900L &&
+                            (now - lastGlobalStripTxElapsedMs) >= 1800L
                         ) {
                             val staleStripNode = nodes.values
                                 .filter {
@@ -1257,8 +1257,7 @@ class SymphonyBleManager(private val context: Context) {
         lastPowerOn = powerOn
         lastHwBrightness = hwBrightness.coerceIn(10, 100)
         if (powerOn) {
-            lastDispatchedTarget.compareAndSet(
-                null,
+            lastDispatchedTarget.set(
                 LiveColorTarget(
                     primaryArgb = argb,
                     secondaryArgb = argb,

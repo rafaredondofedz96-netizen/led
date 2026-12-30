@@ -596,6 +596,13 @@ class ExampleUnitTest {
         assertTrue("Close hue midpoint dips gently (${closeMid.brightnessFactor})", closeMid.brightnessFactor in 0.48f..0.52f)
         assertEquals(255, (closeMid.pureColorArgb shr 16) and 0xFF)
         assertTrue("Close red->orange glides green cleanly", ((closeMid.pureColorArgb shr 8) and 0xFF) in 35..65)
+
+        // Achromatic target (white/grey) holds pure endpoints outside the dim valley (no salmon/brown intermediates)
+        val neutralWhite = 0xFFD1D1D1.toInt()
+        val toWhiteEarly = AlbumPaletteExtractor.blendWithVelvetFade(blue, neutralWhite, 0.25f)
+        val toWhiteLate = AlbumPaletteExtractor.blendWithVelvetFade(blue, neutralWhite, 0.75f)
+        assertEquals("Early blue->white holds pure blue", blue, toWhiteEarly.pureColorArgb)
+        assertEquals("Late blue->white blooms pure white", neutralWhite, toWhiteLate.pureColorArgb)
     }
 
     @Test

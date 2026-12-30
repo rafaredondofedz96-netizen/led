@@ -564,7 +564,6 @@ object AlbumPaletteExtractor {
         val brightnessFactor = (1f - (1f - minBright) * shapedBell).coerceIn(minBright, 1f)
 
         val pureColor = when {
-            isAchromatic -> lerpRgb(startArgb, endArgb, t)
             isCloseHue -> {
                 val eased = ((1.0 - cos(t * PI)) * 0.5).toFloat().coerceIn(0f, 1f)
                 var deltaH = hsvB[0] - hsvA[0]

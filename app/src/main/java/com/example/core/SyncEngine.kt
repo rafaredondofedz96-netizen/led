@@ -304,7 +304,9 @@ class SyncEngine(
                     DiagnosticLogger.log("BLE", "Controladores conectados: ${newlyConnected.joinToString()}")
                     restoreConfigJob?.cancel()
                     restoreConfigJob = scope.launch {
-                        val hwBrightness = if (saved.coverSyncStyle == CoverSyncStyle.FIJO) saved.brightness else 100
+                        // Always keep hardware brightness at 100% headroom so RGB scaling happens
+                        // exactly once (prevents 40%x40%=16% double dimming and low-PWM strip glitches).
+                        val hwBrightness = 100
                         lastSentHwBrightness = hwBrightness
                         val targetColor = when {
                             saved.syncEnabled -> if (_playback.value.track != null) _playback.value.liveLedArgb else saved.lastLiveLedArgb
@@ -341,9 +343,9 @@ class SyncEngine(
         if (!saved.powerOn) return
 
         delay(520L)
-        // Keep hardware brightness at 100% headroom for animated modes (Latido / Flujo Suave)
-        // so PWM scaling via RGB achieves crisp dynamic beat contrast without double dimming.
-        val hwBrightness = if (saved.coverSyncStyle == CoverSyncStyle.FIJO) saved.brightness else 100
+        // Always keep hardware brightness at 100% headroom so RGB scaling happens
+        // strictly once across all modes (eliminates double dimming and color skew at low brightness).
+        val hwBrightness = 100
         lastSentHwBrightness = hwBrightness
         bleManager.setKnownHwBrightness(hwBrightness)
         bleManager.sendControlPacketsAll { profile ->
@@ -784,12 +786,15 @@ class SyncEngine(
                         flowThreeColors = saved.flowThreeColors,
                         flowPulseDepthPercent = saved.flowPulseDepth,
                     )
+                    // Keep effective absolute brightness diode-safe (>= ~16%) even when the user
+                    // sets low cabin brightness (e.g. 40%), preventing individual strip LEDs from shifting color.
+                    val diodeSafeDistantFloor = (16f / maxBrightness.coerceAtLeast(16f)).coerceIn(0.16f, 0.45f)
                     val velvet = AlbumPaletteExtractor.blendWithVelvetFade(
                         startArgb = fromFrame.pureColorArgb,
                         endArgb = toFrame.pureColorArgb,
                         fraction = easedT,
                         closeMinBrightness = 0.50f,
-                        distantMinBrightness = 0.16f,
+                        distantMinBrightness = diodeSafeDistantFloor,
                     )
                     velvet.pureColorArgb to velvet.brightnessFactor
                 }
@@ -870,9 +875,15 @@ class SyncEngine(
                     lastConnectedCount = 0
                 }
 
-                // Sync pure vibrant song color (never dimmed by beat/cabin brightness) to TS10 radio buttons.
+                // Sync clean song color (never dimmed by beat/cabin brightness) to TS10 radio buttons.
+                // In Fijo/Latido send the exact destination hue so buttons jump cleanly once without muddy intermediates.
                 if (saved.powerOn && saved.syncRadioButtonColor) {
-                    Ts10PanelLedController.applyColorAsync(scope, outPrimary, force = false, note = "SYNC")
+                    val radioColor = if (saved.coverSyncStyle == CoverSyncStyle.FLUJO_SUAVE) {
+                        outPrimary
+                    } else {
+                        toFrame.pureColorArgb
+                    }
+                    Ts10PanelLedController.applyColorAsync(scope, radioColor, force = false, note = "SYNC")
                 }
 
                 val dtSec = dtMs / 1000f
@@ -1536,7 +1547,7 @@ class SyncEngine(
             prefsStore.setBrightness(clamped)
             delay(85L)
             val saved = _prefs.value
-            val hwBrightness = if (saved.coverSyncStyle == CoverSyncStyle.FIJO) clamped else 100
+            val hwBrightness = 100
             if (saved.powerOn && hwBrightness != lastSentHwBrightness) {
                 lastSentHwBrightness = hwBrightness
                 bleManager.setKnownHwBrightness(hwBrightness)
@@ -1614,7 +1625,7 @@ class SyncEngine(
             prefsStore.setCoverSyncStyle(style)
             val saved = _prefs.value
             if (saved.powerOn) {
-                val hwBrightness = if (style == CoverSyncStyle.FIJO) saved.brightness else 100
+                val hwBrightness = 100
                 if (hwBrightness != lastSentHwBrightness) {
                     lastSentHwBrightness = hwBrightness
                     bleManager.setKnownHwBrightness(hwBrightness)
