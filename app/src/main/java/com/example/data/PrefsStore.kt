@@ -75,7 +75,7 @@ data class SavedAppPrefs(
     val deviceProfiles: Map<String, ProtocolProfile> = emptyMap(),
     val deviceColorOrders: Map<String, ColorOrder> = emptyMap(),
     val pureLedCalibration: Boolean = true,
-    val stripBalancePercent: Int = 65,
+    val stripBalancePercent: Int = 0,
     val ultraStableLongStrips: Boolean = true,
     val powerOn: Boolean = true,
     val brightness: Int = 85,
@@ -206,7 +206,7 @@ class PrefsStore(context: Context) {
             deviceProfiles = devProfiles,
             deviceColorOrders = devColorOrders,
             pureLedCalibration = p[Keys.PURE_LED_CAL] ?: true,
-            stripBalancePercent = (p[Keys.STRIP_BALANCE_PERCENT] ?: 65).coerceIn(0, 100),
+            stripBalancePercent = (p[Keys.STRIP_BALANCE_PERCENT] ?: 0).coerceIn(0, 100),
             ultraStableLongStrips = p[Keys.ULTRA_STABLE_LONG_STRIPS] ?: true,
             powerOn = p[Keys.POWER_ON] ?: true,
             brightness = (p[Keys.BRIGHTNESS] ?: 85).coerceIn(10, 100),
@@ -459,6 +459,39 @@ class PrefsStore(context: Context) {
 
     suspend fun saveGithubRepo(repo: String) {
         dataStore.edit { it[Keys.GITHUB_REPO] = repo.trim() }
+    }
+
+    suspend fun resetLightingAndControllersToDefaults() {
+        dataStore.edit { p ->
+            p.remove(Keys.BLE_DEVICES_SET)
+            p.remove(Keys.BLE_ADDRESS)
+            p.remove(Keys.BLE_NAME)
+            p.remove(Keys.DEVICE_PROFILES_SET)
+            p.remove(Keys.DEVICE_COLOR_ORDERS_SET)
+            p.remove(Keys.TRACK_COLOR_SLOTS_SET)
+            p[Keys.PROTOCOL_ID] = ProtocolProfile.AUTO.id
+            p[Keys.COLOR_ORDER] = ColorOrder.RGB.id
+            p[Keys.PURE_LED_CAL] = false
+            p[Keys.STRIP_BALANCE_PERCENT] = 0
+            p[Keys.ULTRA_STABLE_LONG_STRIPS] = true
+            p[Keys.POWER_ON] = true
+            p[Keys.BRIGHTNESS] = 100
+            p[Keys.SPEED] = 40
+            p[Keys.TRANSITION_SPEED] = 40
+            p[Keys.COLOR_SMOOTHING_SPEED] = 35
+            p[Keys.PULSE_MIN_BRIGHTNESS] = 30
+            p[Keys.PULSE_WAVEFORM] = PulseWaveform.SMOOTH_WAVE.id
+            p[Keys.FLOW_THREE_COLORS] = true
+            p[Keys.FLOW_PULSE_DEPTH] = 15
+            p[Keys.SYNC_BEAT_TO_MUSIC] = true
+            p[Keys.BEAT_HALF_TIME] = true
+            p[Keys.COVER_SYNC_STYLE] = CoverSyncStyle.FIJO.id
+            p[Keys.SYNC_ENABLED] = true
+            p[Keys.MANUAL_COLOR] = 0xFF00E1FF.toInt()
+            p[Keys.MANUAL_EFFECT_ACTIVE] = false
+            p[Keys.LAST_LIVE_LED] = 0xFF00E1FF.toInt()
+            p[Keys.ACTIVE_EFFECT] = 0
+        }
     }
 
     companion object {

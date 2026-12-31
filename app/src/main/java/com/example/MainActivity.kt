@@ -577,6 +577,7 @@ private fun ActiveTabContent(
             onConnectDevice = onConnectDevice,
             onDisconnectDevice = viewModel::disconnectBleDevice,
             onDisconnectAll = viewModel::disconnectAllBle,
+            onFullResetControllers = viewModel::fullResetLightsAndControllers,
             onTestDevice = viewModel::testBleDevice,
             onSelectProtocol = viewModel::setProtocolProfile,
             onSelectDeviceProtocol = viewModel::setDeviceProtocol,

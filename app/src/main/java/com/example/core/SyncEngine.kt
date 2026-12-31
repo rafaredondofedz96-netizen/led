@@ -64,6 +64,7 @@ data class LivePlaybackState(
     val authFeedback: String? = null,
     val authError: String? = null,
     val isRadioButtonLedSupported: Boolean = false,
+    val isResettingControllers: Boolean = false,
 )
 
 class SyncEngine(
@@ -1746,6 +1747,115 @@ class SyncEngine(
 
     fun disconnectAllBleDevices() {
         bleManager.disconnectAll()
+    }
+
+    fun fullResetLightsAndControllers() {
+        if (_playback.value.isResettingControllers) return
+        scope.launch {
+            _playback.update { it.copy(isResettingControllers = true) }
+            try {
+                DiagnosticLogger.log("RESET", "Iniciando reseteo completo de luces y controladores")
+                restoreConfigJob?.cancel()
+                restoreConfigJob = null
+                reconnectJob?.cancel()
+                reconnectJob = null
+                brightnessControlJob?.cancel()
+                brightnessControlJob = null
+                animationJob?.cancel()
+                animationJob = null
+
+                bleManager.stopScan()
+                bleManager.clearControlQueue()
+
+                val hadConnected = bleState.value.isConnected
+                if (hadConnected) {
+                    bleManager.setStatusMessage("Reseteando luces (1/3): apagando tiras y reposapiés…")
+                    bleManager.sendPowerAll(false)
+                    delay(950L)
+
+                    bleManager.setStatusMessage("Reseteando luces (2/3): encendiendo en modo estático…")
+                    bleManager.sendPowerAll(true)
+                    delay(450L)
+
+                    bleManager.setKnownHwBrightness(100)
+                    bleManager.sendControlPacketsAll { profile ->
+                        LedProtocol.buildBrightnessPackets(profile, 100)
+                    }
+                    delay(320L)
+
+                    bleManager.setStatusMessage("Reseteando luces (3/3): verificando Blanco Puro (RGB sin filtros)…")
+                    bleManager.sendLiveColorAll(
+                        argb = 0xFFFFFFFF.toInt(),
+                        brightnessPercent = 100,
+                        colorOrder = ColorOrder.RGB,
+                        pureLedCalibration = false,
+                        stripBalancePercent = 0,
+                    )
+                    bleManager.forceRefreshLive()
+                    delay(1500L)
+                }
+
+                // Clear all lighting/calibration lock overrides while keeping TS10 auto-start & radio LED toggles.
+                lockPrefs.edit()
+                    .remove("cover_sync_style")
+                    .remove("pulse_waveform")
+                    .remove("flow_three_colors")
+                    .remove("flow_pulse_depth")
+                    .remove("sync_beat_to_music")
+                    .remove("beat_half_time")
+                    .remove("transition_speed")
+                    .remove("color_smoothing_speed")
+                    .remove("pulse_min_brightness")
+                    .remove("brightness")
+                    .remove("sync_enabled")
+                    .remove("power_on")
+                    .remove("manual_color")
+                    .remove("last_live_led")
+                    .remove("pure_led_cal")
+                    .remove("strip_balance_percent")
+                    .remove("ultra_stable_long_strips")
+                    .remove("color_order")
+                    .remove("protocol_id")
+                    .commit()
+
+                prefsStore.resetLightingAndControllersToDefaults()
+                val freshSaved = applyLockOverrides(prefsStore.getSnapshot())
+                _prefs.value = freshSaved
+                lastSentHwBrightness = -1
+                prevConnectedAddresses = emptySet()
+                autoConnectAttempted = true
+
+                bleManager.resetAndForgetAll()
+
+                _playback.update {
+                    it.copy(
+                        activePaletteSlot = 0,
+                        liveLedArgb = 0xFF00E1FF.toInt(),
+                        liveBrightnessPercent = 100,
+                        isResettingControllers = false,
+                    )
+                }
+
+                if (freshSaved.syncRadioButtonColor) {
+                    Ts10PanelLedController.applyColorAsync(
+                        scope,
+                        0xFF00E1FF.toInt(),
+                        force = true,
+                        note = "RESET",
+                    )
+                }
+
+                ensureLoopsState(freshSaved)
+                DiagnosticLogger.log("RESET", "Reseteo completo finalizado -> valores de fábrica RGB sin balance")
+
+                if (bleState.value.isBluetoothEnabled && bleManager.hasBleScanPermission()) {
+                    delay(250L)
+                    bleManager.startScan()
+                }
+            } finally {
+                _playback.update { it.copy(isResettingControllers = false) }
+            }
+        }
     }
 
     fun setProtocolProfile(profile: ProtocolProfile) {

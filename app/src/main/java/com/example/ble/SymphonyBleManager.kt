@@ -545,6 +545,53 @@ class SymphonyBleManager(private val context: Context) {
         publishNodesState()
     }
 
+    fun setStatusMessage(message: String?) {
+        _state.update { it.copy(statusMessage = message) }
+    }
+
+    fun clearControlQueue() {
+        while (controlChannel.tryReceive().isSuccess) {
+            // drained
+        }
+    }
+
+    fun resetAndForgetAll() {
+        stopScan()
+        clearControlQueue()
+        pendingLiveTarget.set(null)
+        lastDispatchedTarget.set(null)
+        forceResendLive.set(false)
+        deviceProfileOverrides.clear()
+        deviceColorOrderOverrides.clear()
+        manuallyDisconnectedAddresses.clear()
+        connectRetriesByAddress.clear()
+        consecutiveTimeoutsByAddress.clear()
+        scanMissesByAddress.clear()
+        scannedDevicesCache.clear()
+        scannedRssiCache.clear()
+        pendingCloseReadyElapsedMs.clear()
+        synchronized(discoveredMap) { discoveredMap.clear() }
+        nodes.keys.toList().forEach { addr ->
+            closeNodeInternal(addr, clearGattCache = true, immediateClose = true)
+        }
+        lastPowerOn = true
+        lastHwBrightness = 100
+        lastGlobalStripTxElapsedMs = 0L
+        lastGlobalFootwellTxElapsedMs = 0L
+        ultraStableLongStrips = true
+        DiagnosticLogger.log("RESET", "GATT cache, colas y controladores olvidados")
+        _state.update {
+            it.copy(
+                selectedProfile = ProtocolProfile.AUTO,
+                devicesByAddress = emptyMap(),
+                discoveredDevices = emptyList(),
+                lastTxHex = "--",
+                lastWriteLatencyMs = 0L,
+                statusMessage = "Reseteo completo listo. Toca ambos LEDCAR-01 para vincularlos de nuevo.",
+            )
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun closeNodeInternal(
         address: String,

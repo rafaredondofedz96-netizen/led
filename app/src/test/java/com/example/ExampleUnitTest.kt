@@ -165,7 +165,7 @@ class ExampleUnitTest {
         assertTrue(defaults.autoMinimizeAfterCarConnect)
         assertTrue(defaults.autoEnableBluetooth)
         assertFalse(defaults.manualEffectActive)
-        assertEquals(65, defaults.stripBalancePercent)
+        assertEquals(0, defaults.stripBalancePercent)
         assertTrue(defaults.ultraStableLongStrips)
         assertEquals(12, defaults.pulseMinBrightness)
         assertTrue(defaults.syncBeatToMusic)
@@ -175,6 +175,21 @@ class ExampleUnitTest {
         assertEquals(CoverSyncStyle.LATIDO, CoverSyncStyle.fromId("primary_pulse"))
         assertEquals(CoverSyncStyle.FLUJO_SUAVE, CoverSyncStyle.fromId("tri_flow"))
         assertEquals(CoverSyncStyle.FIJO, CoverSyncStyle.fromId("solid"))
+
+        val matched = LedProtocol.buildColorPackets(
+            profile = ProtocolProfile.LEDCAR_01,
+            stripArgb = 0xFFFF0055.toInt(),
+            footwellArgb = 0xFFFF0055.toInt(),
+            brightnessPercent = 100,
+            colorOrder = ColorOrder.RGB,
+            pureLedCalibration = false,
+            stripBalancePercent = 0,
+        )
+        assertEquals(2, matched.size)
+        // 0x7B RGB bytes (indices 3,4,5) must exactly match 0x7E RGB bytes (indices 4,5,6)
+        assertEquals(matched[0][3], matched[1][4])
+        assertEquals(matched[0][4], matched[1][5])
+        assertEquals(matched[0][5], matched[1][6])
     }
 
     @Test

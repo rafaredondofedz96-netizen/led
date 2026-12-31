@@ -19,6 +19,8 @@ import androidx.compose.material.icons.rounded.BluetoothConnected
 import androidx.compose.material.icons.rounded.BluetoothDisabled
 import androidx.compose.material.icons.rounded.BluetoothSearching
 import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -28,7 +30,12 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -62,6 +69,7 @@ fun BluetoothScreen(
     onConnectDevice: (String, String) -> Unit,
     onDisconnectDevice: (String) -> Unit,
     onDisconnectAll: () -> Unit,
+    onFullResetControllers: () -> Unit,
     onTestDevice: (String) -> Unit,
     onSelectProtocol: (ProtocolProfile) -> Unit,
     onSelectDeviceProtocol: (String, ProtocolProfile) -> Unit,
@@ -103,6 +111,7 @@ fun BluetoothScreen(
                     onStopScan = onStopScan,
                     onDisconnectDevice = onDisconnectDevice,
                     onDisconnectAll = onDisconnectAll,
+                    onFullResetControllers = onFullResetControllers,
                     onTestDevice = onTestDevice,
                     onSelectDeviceProtocol = onSelectDeviceProtocol,
                     onSelectDeviceColorOrder = onSelectDeviceColorOrder,
@@ -172,6 +181,7 @@ fun BluetoothScreen(
                 onStopScan = onStopScan,
                 onDisconnectDevice = onDisconnectDevice,
                 onDisconnectAll = onDisconnectAll,
+                onFullResetControllers = onFullResetControllers,
                 onTestDevice = onTestDevice,
                 onSelectDeviceProtocol = onSelectDeviceProtocol,
                 onSelectDeviceColorOrder = onSelectDeviceColorOrder,
@@ -230,6 +240,7 @@ private fun ConnectionStatusCard(
     onStopScan: () -> Unit,
     onDisconnectDevice: (String) -> Unit,
     onDisconnectAll: () -> Unit,
+    onFullResetControllers: () -> Unit,
     onTestDevice: (String) -> Unit,
     onSelectDeviceProtocol: (String, ProtocolProfile) -> Unit,
     onSelectDeviceColorOrder: (String, ColorOrder?) -> Unit,
@@ -242,6 +253,70 @@ private fun ConnectionStatusCard(
 ) {
     val ble = state.ble
     val activeNodes = ble.devicesByAddress.values.toList()
+    var showFullResetDialog by remember { mutableStateOf(false) }
+    val isResetting = state.playback.isResettingControllers
+
+    if (showFullResetDialog) {
+        AlertDialog(
+            onDismissRequest = { showFullResetDialog = false },
+            containerColor = CockpitSurface,
+            icon = {
+                Icon(
+                    imageVector = Icons.Rounded.RestartAlt,
+                    contentDescription = "Reseteo completo",
+                    tint = CoralError,
+                )
+            },
+            title = {
+                Text(
+                    text = "Reseteo completo de luces",
+                    style = MaterialTheme.typography.titleLarge,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Esto apagará y encenderá tus controladores en Blanco Puro (1,5 s), pondrá todo en modo de fábrica seguro (AUTO, RGB, Igualar Tiras 0%, sin filtros, Color Fijo, brillo 100%), limpiará la caché Bluetooth y olvidará los controladores guardados para buscarlos de nuevo.",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        text = "Se mantienen tu cuenta de Spotify y los permisos de la TS10.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SpotifyGreen,
+                    )
+                    Text(
+                        text = "Si alguna tira sigue con la intro multicolor o colores cambiados tras el reset, corta la corriente de 12V de las cajas LED durante 15 segundos y revisa su orden RGB/GRB.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AmberWarn,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showFullResetDialog = false
+                        onFullResetControllers()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = CoralError),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("confirm_full_reset_button"),
+                ) {
+                    Text("Resetear todo", color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showFullResetDialog = false },
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("cancel_full_reset_button"),
+                ) {
+                    Text("Cancelar", color = TextSecondary)
+                }
+            },
+        )
+    }
 
     Surface(
         shape = MaterialTheme.shapes.large,
@@ -549,6 +624,43 @@ private fun ConnectionStatusCard(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(stringResource(R.string.disconnect), color = CoralError)
                     }
+                }
+            }
+
+            OutlinedButton(
+                onClick = { showFullResetDialog = true },
+                enabled = !isResetting,
+                border = BorderStroke(1.dp, CoralError.copy(alpha = 0.75f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .testTag("full_reset_controllers_button"),
+            ) {
+                if (isResetting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = CoralError,
+                        strokeWidth = 2.dp,
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Reseteando luces y controladores…",
+                        color = CoralError,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.RestartAlt,
+                        contentDescription = "Reseteo completo de luces y controladores",
+                        tint = CoralError,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Reseteo completo luces y controladores",
+                        color = CoralError,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             }
         }
