@@ -352,7 +352,7 @@ object LedProtocol {
             ProtocolProfile.AUTO -> {
                 val scaled32 = ((br * 32) / 100).coerceIn(1, 32)
                 byteArrayOf(
-                    0x7B, 0xFF.toByte(), 0x01, scaled32.toByte(), 0x20, 0x00, 0xFF.toByte(), 0xFF.toByte(), 0xBF.toByte()
+                    0x7B, 0xFF.toByte(), 0x01, scaled32.toByte(), br.toByte(), 0x00, 0xFF.toByte(), 0xFF.toByte(), 0xBF.toByte()
                 )
             }
             ProtocolProfile.ELK_LED_LAMP -> byteArrayOf(

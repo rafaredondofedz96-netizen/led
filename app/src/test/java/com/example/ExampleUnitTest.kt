@@ -153,8 +153,14 @@ class ExampleUnitTest {
         assertEquals(0x7B.toByte(), brightnessPkts[0][0])
         assertEquals(0x01.toByte(), brightnessPkts[0][2])
         assertEquals(16.toByte(), brightnessPkts[0][3])
+        assertEquals(50.toByte(), brightnessPkts[0][4])
         assertEquals(0x7E.toByte(), brightnessPkts[1][0])
         assertEquals(50.toByte(), brightnessPkts[1][3])
+
+        val fullBrightPkts = LedProtocol.buildBrightnessPackets(ProtocolProfile.LEDCAR_01, 100)
+        assertEquals(0x20.toByte(), fullBrightPkts[0][3])
+        assertEquals(0x64.toByte(), fullBrightPkts[0][4])
+        assertEquals(0x64.toByte(), fullBrightPkts[1][3])
     }
 
     @Test

@@ -1771,17 +1771,17 @@ class SyncEngine(
                 if (hadConnected) {
                     bleManager.setStatusMessage("Reseteando luces (1/3): apagando tiras y reposapiés…")
                     bleManager.sendPowerAll(false)
-                    delay(950L)
+                    delay(1800L)
 
                     bleManager.setStatusMessage("Reseteando luces (2/3): encendiendo en modo estático…")
                     bleManager.sendPowerAll(true)
-                    delay(450L)
+                    delay(900L)
 
                     bleManager.setKnownHwBrightness(100)
                     bleManager.sendControlPacketsAll { profile ->
                         LedProtocol.buildBrightnessPackets(profile, 100)
                     }
-                    delay(320L)
+                    delay(900L)
 
                     bleManager.setStatusMessage("Reseteando luces (3/3): verificando Blanco Puro (RGB sin filtros)…")
                     bleManager.sendLiveColorAll(
@@ -1792,7 +1792,7 @@ class SyncEngine(
                         stripBalancePercent = 0,
                     )
                     bleManager.forceRefreshLive()
-                    delay(1500L)
+                    delay(2000L)
                 }
 
                 // Clear all lighting/calibration lock overrides while keeping TS10 auto-start & radio LED toggles.
