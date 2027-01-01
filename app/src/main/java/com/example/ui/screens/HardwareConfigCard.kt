@@ -17,6 +17,7 @@ import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -40,19 +41,32 @@ import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.TextSecondary
 
 /**
- * Integrates the documented ELK / LEDCAR-01 hardware pin-order command (7E 00 08 [01..06] ... EF)
- * used by the original LED LAMP app, paired with an immediate pure-Red check so mismatched strips
- * (e.g. GRB swapping Red/Green while keeping Blue and White identical) can be verified live.
+ * Provides zero-phone calibration straight on the head unit:
+ * 1) Sends both documented ELK/LEDCAR 0x7E hardware pin-order commands (0x08 + 0x81).
+ * 2) Allows independent per-channel software color order for 0x7B (addressable strips)
+ *    vs 0x7E (door/footwell RGB) so mismatched channels immediately render identical colors.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun HardwareLedLampConfigCard(
     isConnected: Boolean,
     isBusy: Boolean,
+    strip7bColorOrder: ColorOrder?,
+    footwell7eColorOrder: ColorOrder?,
     onApplyHardwareColorOrder: (ColorOrder) -> Unit,
+    onSelectStrip7bColorOrder: (ColorOrder?) -> Unit,
+    onSelectFootwell7eColorOrder: (ColorOrder?) -> Unit,
     onRunRgbPrimaryTest: () -> Unit,
 ) {
     var lastSentOrder by remember { mutableStateOf<ColorOrder?>(null) }
+    val allOrders = listOf(
+        ColorOrder.RGB,
+        ColorOrder.GRB,
+        ColorOrder.RBG,
+        ColorOrder.BRG,
+        ColorOrder.GBR,
+        ColorOrder.BGR,
+    )
 
     Surface(
         shape = MaterialTheme.shapes.large,
@@ -75,30 +89,83 @@ internal fun HardwareLedLampConfigCard(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "Ajuste Hardware (como LED LAMP)",
+                    text = "Igualar Tiras sin Móvil (como LED LAMP)",
                     style = MaterialTheme.typography.titleLarge,
                 )
             }
 
             Text(
-                text = "Envía el comando hardware 7E 00 08 a la caja LED para corregir el orden de pines (RGB / GRB / etc.) y pone Rojo Puro al instante para comprobarlo.",
+                text = "1. Pulsa cada chip hasta que Tiras (7B) y Puertas/Pies (7E) se pongan ambos en ROJO PURO al mismo tiempo.",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary,
             )
 
-            val hwOrders = listOf(
-                ColorOrder.RGB,
-                ColorOrder.RBG,
-                ColorOrder.GRB,
-                ColorOrder.GBR,
-                ColorOrder.BRG,
-                ColorOrder.BGR,
+            Text(
+                text = "Canal Tiras largas (7B):",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
             )
             FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                hwOrders.forEach { order ->
+                FilterChip(
+                    selected = strip7bColorOrder == null,
+                    enabled = !isBusy,
+                    onClick = { onSelectStrip7bColorOrder(null) },
+                    label = { Text("Auto") },
+                    modifier = Modifier.testTag("ch7b_order_AUTO"),
+                )
+                allOrders.forEach { order ->
+                    FilterChip(
+                        selected = strip7bColorOrder == order,
+                        enabled = !isBusy,
+                        onClick = { onSelectStrip7bColorOrder(order) },
+                        label = { Text(order.label, fontWeight = FontWeight.SemiBold) },
+                        modifier = Modifier.testTag("ch7b_order_${order.id}"),
+                    )
+                }
+            }
+
+            Text(
+                text = "Canal Puertas / Reposapiés (7E):",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FilterChip(
+                    selected = footwell7eColorOrder == null,
+                    enabled = !isBusy,
+                    onClick = { onSelectFootwell7eColorOrder(null) },
+                    label = { Text("Auto") },
+                    modifier = Modifier.testTag("ch7e_order_AUTO"),
+                )
+                allOrders.forEach { order ->
+                    FilterChip(
+                        selected = footwell7eColorOrder == order,
+                        enabled = !isBusy,
+                        onClick = { onSelectFootwell7eColorOrder(order) },
+                        label = { Text(order.label, fontWeight = FontWeight.SemiBold) },
+                        modifier = Modifier.testTag("ch7e_order_${order.id}"),
+                    )
+                }
+            }
+
+            HorizontalDivider(color = CockpitBorder)
+
+            Text(
+                text = "2. Orden hardware directo a la caja (7E 00 08 + 7E 00 81):",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                allOrders.forEach { order ->
                     FilterChip(
                         selected = lastSentOrder == order,
                         enabled = isConnected && !isBusy,
@@ -151,7 +218,7 @@ internal fun HardwareLedLampConfigCard(
             }
 
             Text(
-                text = "Nota: la animación de bienvenida multicolor (al dar 12V) y el número de píxeles/chip IC de las tiras 7B no tienen comandos públicos documentados; para no desconfigurar los píxeles, no enviamos tramas 7B a ciegas.",
+                text = "Nota: la intro multicolor de bienvenida (al dar 12V) va guardada en el firmware de cada caja y no existe trama pública segura para cambiarla sin ver lo que envía LED LAMP.",
                 style = MaterialTheme.typography.bodySmall,
                 color = AmberWarn,
             )

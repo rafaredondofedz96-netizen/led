@@ -188,8 +188,22 @@ class SymphonyBleManager(private val context: Context) {
     @Volatile
     private var ultraStableLongStrips: Boolean = true
 
+    @Volatile
+    private var strip7bColorOrderOverride: ColorOrder? = null
+
+    @Volatile
+    private var footwell7eColorOrderOverride: ColorOrder? = null
+
     fun setUltraStableLongStrips(enabled: Boolean) {
         ultraStableLongStrips = enabled
+    }
+
+    fun setChannelColorOrderOverrides(strip7b: ColorOrder?, footwell7e: ColorOrder?) {
+        strip7bColorOrderOverride = strip7b
+        footwell7eColorOrderOverride = footwell7e
+        nodes.values.forEach { it.lastSentPackets = null }
+        forceResendLive.set(true)
+        liveSignalChannel.trySend(Unit)
     }
 
     fun setKnownHwBrightness(brightnessPercent: Int) {
@@ -334,6 +348,12 @@ class SymphonyBleManager(private val context: Context) {
 
     private fun effectiveColorOrderFor(node: BleNode, defaultOrder: ColorOrder): ColorOrder =
         deviceColorOrderOverrides[node.address] ?: defaultOrder
+
+    private fun effectiveStrip7bOrderFor(node: BleNode, defaultOrder: ColorOrder): ColorOrder =
+        strip7bColorOrderOverride ?: effectiveColorOrderFor(node, defaultOrder)
+
+    private fun effectiveFootwell7eOrderFor(node: BleNode, defaultOrder: ColorOrder): ColorOrder =
+        footwell7eColorOrderOverride ?: effectiveColorOrderFor(node, defaultOrder)
 
     fun effectiveProfile(): ProtocolProfile {
         val selected = _state.value.selectedProfile
@@ -579,6 +599,8 @@ class SymphonyBleManager(private val context: Context) {
         lastGlobalStripTxElapsedMs = 0L
         lastGlobalFootwellTxElapsedMs = 0L
         ultraStableLongStrips = true
+        strip7bColorOrderOverride = null
+        footwell7eColorOrderOverride = null
         DiagnosticLogger.log("RESET", "GATT cache, colas y controladores olvidados")
         _state.update {
             it.copy(
@@ -1051,6 +1073,8 @@ class SymphonyBleManager(private val context: Context) {
                                 colorOrder = effectiveColorOrderFor(node, target.defaultColorOrder),
                                 pureLedCalibration = target.pureLedCalibration,
                                 stripBalancePercent = target.stripBalancePercent,
+                                strip7bColorOrder = effectiveStrip7bOrderFor(node, target.defaultColorOrder),
+                                footwell7eColorOrder = effectiveFootwell7eOrderFor(node, target.defaultColorOrder),
                             )
                             val prev = if (forceAll) null else node.lastSentPackets
                             val toSend = packets.mapIndexed { i, pkt ->
@@ -1155,6 +1179,8 @@ class SymphonyBleManager(private val context: Context) {
                                     colorOrder = effectiveColorOrderFor(delayedBootNode, lastTarget.defaultColorOrder),
                                     pureLedCalibration = lastTarget.pureLedCalibration,
                                     stripBalancePercent = lastTarget.stripBalancePercent,
+                                    strip7bColorOrder = effectiveStrip7bOrderFor(delayedBootNode, lastTarget.defaultColorOrder),
+                                    footwell7eColorOrder = effectiveFootwell7eOrderFor(delayedBootNode, lastTarget.defaultColorOrder),
                                 ).lastOrNull()
                                 if (wakePkt != null) {
                                     writeBytesSerialized(delayedBootNode, wakePkt, note = "BOOT-7E-ON")
@@ -1206,6 +1232,8 @@ class SymphonyBleManager(private val context: Context) {
                                     colorOrder = effectiveColorOrderFor(staleStripNode, lastTarget.defaultColorOrder),
                                     pureLedCalibration = lastTarget.pureLedCalibration,
                                     stripBalancePercent = lastTarget.stripBalancePercent,
+                                    strip7bColorOrder = effectiveStrip7bOrderFor(staleStripNode, lastTarget.defaultColorOrder),
+                                    footwell7eColorOrder = effectiveFootwell7eOrderFor(staleStripNode, lastTarget.defaultColorOrder),
                                 ).firstOrNull()
                                 if (stripPkt != null && stripPkt.isNotEmpty() && stripPkt[0] == 0x7B.toByte()) {
                                     writeBytesSerialized(staleStripNode, stripPkt, note = "KEEPALIVE-7B")
@@ -1250,6 +1278,8 @@ class SymphonyBleManager(private val context: Context) {
                                     colorOrder = effectiveColorOrderFor(staleNode, lastTarget.defaultColorOrder),
                                     pureLedCalibration = lastTarget.pureLedCalibration,
                                     stripBalancePercent = lastTarget.stripBalancePercent,
+                                    strip7bColorOrder = effectiveStrip7bOrderFor(staleNode, lastTarget.defaultColorOrder),
+                                    footwell7eColorOrder = effectiveFootwell7eOrderFor(staleNode, lastTarget.defaultColorOrder),
                                 )
                                 val footwellPkt = packets.lastOrNull()
                                 if (footwellPkt != null && footwellPkt.isNotEmpty() && footwellPkt[0] == 0x7E.toByte()) {
@@ -1349,6 +1379,8 @@ class SymphonyBleManager(private val context: Context) {
                     colorOrder = order,
                     pureLedCalibration = pureLedCalibration,
                     stripBalancePercent = stripBalancePercent,
+                    strip7bColorOrder = effectiveStrip7bOrderFor(node, defaultColorOrder),
+                    footwell7eColorOrder = effectiveFootwell7eOrderFor(node, defaultColorOrder),
                 )
                 colorPkts.forEach { pkt -> controlChannel.trySend(node.address to pkt) }
             }
@@ -1453,6 +1485,8 @@ class SymphonyBleManager(private val context: Context) {
             colorOrder = order,
             pureLedCalibration = pureLedCalibration,
             stripBalancePercent = stripBalancePercent,
+            strip7bColorOrder = effectiveStrip7bOrderFor(node, defaultColorOrder),
+            footwell7eColorOrder = effectiveFootwell7eOrderFor(node, defaultColorOrder),
         ).forEach { controlChannel.trySend(address to it) }
     }
 

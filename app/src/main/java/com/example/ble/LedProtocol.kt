@@ -308,6 +308,8 @@ object LedProtocol {
         colorOrder: ColorOrder = ColorOrder.RGB,
         pureLedCalibration: Boolean = true,
         stripBalancePercent: Int = 65,
+        strip7bColorOrder: ColorOrder = colorOrder,
+        footwell7eColorOrder: ColorOrder = colorOrder,
     ): List<ByteArray> {
         val p = if (profile == ProtocolProfile.AUTO) ProtocolProfile.LEDCAR_01 else profile
         return if (p == ProtocolProfile.LEDCAR_01) {
@@ -315,7 +317,7 @@ object LedProtocol {
                 profile = ProtocolProfile.LEDCAR_01_ONLY_7B,
                 argb = stripArgb,
                 brightnessPercent = brightnessPercent,
-                colorOrder = colorOrder,
+                colorOrder = strip7bColorOrder,
                 pureLedCalibration = pureLedCalibration,
                 stripBalancePercent = stripBalancePercent,
             )
@@ -323,18 +325,24 @@ object LedProtocol {
                 profile = ProtocolProfile.ELK_LED_LAMP,
                 argb = footwellArgb,
                 brightnessPercent = brightnessPercent,
-                colorOrder = colorOrder,
+                colorOrder = footwell7eColorOrder,
                 pureLedCalibration = pureLedCalibration,
                 stripBalancePercent = 0,
             )
             listOf(pkt7B, pkt7E)
         } else {
+            val singleOrder = when (p) {
+                ProtocolProfile.LEDCAR_01_ONLY_7B,
+                ProtocolProfile.LEDCAR_01_ALT -> strip7bColorOrder
+                ProtocolProfile.ELK_LED_LAMP -> footwell7eColorOrder
+                else -> colorOrder
+            }
             listOf(
                 buildColorPacket(
                     profile = p,
                     argb = stripArgb,
                     brightnessPercent = brightnessPercent,
-                    colorOrder = colorOrder,
+                    colorOrder = singleOrder,
                     pureLedCalibration = pureLedCalibration,
                     stripBalancePercent = stripBalancePercent,
                 )
@@ -404,6 +412,29 @@ object LedProtocol {
             }
             else -> null
         }
+    }
+
+    /**
+     * Returns both documented 0x7E hardware pin-order frames (ELK standard 0x08 + alt 0x81)
+     * so controllers using either firmware revision reset their RGB channel routing.
+     */
+    fun buildHardwareColorOrderPackets(
+        profile: ProtocolProfile,
+        colorOrder: ColorOrder,
+    ): List<ByteArray> {
+        val primary = buildHardwareColorOrderPacket(profile, colorOrder) ?: return emptyList()
+        val (c1, c2, c3) = when (colorOrder) {
+            ColorOrder.RGB -> Triple(0x01, 0x02, 0x03)
+            ColorOrder.RBG -> Triple(0x01, 0x03, 0x02)
+            ColorOrder.GRB -> Triple(0x02, 0x01, 0x03)
+            ColorOrder.GBR -> Triple(0x02, 0x03, 0x01)
+            ColorOrder.BRG -> Triple(0x03, 0x01, 0x02)
+            ColorOrder.BGR -> Triple(0x03, 0x02, 0x01)
+        }
+        val alt81 = byteArrayOf(
+            0x7E, 0x00, 0x81.toByte(), c1.toByte(), c2.toByte(), c3.toByte(), 0x00, 0x00, 0xEF.toByte()
+        )
+        return listOf(primary, alt81)
     }
 
     fun toHexString(bytes: ByteArray): String =

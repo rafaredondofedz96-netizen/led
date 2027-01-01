@@ -585,6 +585,8 @@ private fun ActiveTabContent(
             onSelectDeviceProtocol = viewModel::setDeviceProtocol,
             onSelectColorOrder = viewModel::setColorOrder,
             onSelectDeviceColorOrder = viewModel::setDeviceColorOrder,
+            onSelectStrip7bColorOrder = viewModel::setStrip7bColorOrder,
+            onSelectFootwell7eColorOrder = viewModel::setFootwell7eColorOrder,
             onTogglePureCalibration = viewModel::setPureLedCalibration,
             onStripBalanceChange = viewModel::setStripBalancePercent,
             onToggleUltraStableLongStrips = viewModel::setUltraStableLongStrips,

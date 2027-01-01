@@ -203,6 +203,12 @@ class SyncEngine(
             colorOrder = if (lp.contains("color_order")) {
                 ColorOrder.fromId(lp.getString("color_order", base.colorOrder.id))
             } else base.colorOrder,
+            strip7bColorOrder = if (lp.contains("strip_7b_color_order")) {
+                lp.getString("strip_7b_color_order", null)?.takeIf { it.isNotBlank() }?.let(ColorOrder::fromId)
+            } else base.strip7bColorOrder,
+            footwell7eColorOrder = if (lp.contains("footwell_7e_color_order")) {
+                lp.getString("footwell_7e_color_order", null)?.takeIf { it.isNotBlank() }?.let(ColorOrder::fromId)
+            } else base.footwell7eColorOrder,
             protocolId = if (lp.contains("protocol_id")) {
                 lp.getString("protocol_id", base.protocolId) ?: base.protocolId
             } else base.protocolId,
@@ -264,6 +270,7 @@ class SyncEngine(
                 _prefs.value = saved
                 bleManager.setSelectedProfile(ProtocolProfile.fromId(saved.protocolId))
                 bleManager.setDeviceOverrides(saved.deviceProfiles, saved.deviceColorOrders)
+                bleManager.setChannelColorOrderOverrides(saved.strip7bColorOrder, saved.footwell7eColorOrder)
                 bleManager.setUltraStableLongStrips(saved.ultraStableLongStrips)
 
                 if (!initialColorRestored) {
@@ -1296,6 +1303,7 @@ class SyncEngine(
                 _prefs.value = saved
                 bleManager.setSelectedProfile(ProtocolProfile.fromId(saved.protocolId))
                 bleManager.setDeviceOverrides(saved.deviceProfiles, saved.deviceColorOrders)
+                bleManager.setChannelColorOrderOverrides(saved.strip7bColorOrder, saved.footwell7eColorOrder)
                 bleManager.setUltraStableLongStrips(saved.ultraStableLongStrips)
                 bleManager.refreshAdapterState()
 
@@ -1509,7 +1517,7 @@ class SyncEngine(
         val header = listOf(
             "TS10 Permisos: BT_ON=${ble.isBluetoothEnabled} Overlay=$hasOverlay SinAhorro=$isNoBattery SysBind=$hasSysBind AutoOpen=${saved.autoOpenOnCarStart} AutoMin=${saved.autoMinimizeAfterCarConnect} RadioLED=$radioLedSummary",
             "Estado LED: power=${saved.powerOn} sync=${saved.syncEnabled} modo=${saved.coverSyncStyle.id} onda=${saved.pulseWaveform.id} beatSync=${saved.syncBeatToMusic}(half=${saved.beatHalfTime}) $bpmStr",
-            "Ajustes: brillo=${saved.brightness}% minPulso=${saved.pulseMinBrightness}% vel=${saved.transitionSpeed} suavColor=${saved.colorSmoothingSpeed} pureCal=${saved.pureLedCalibration} balTiras=${saved.stripBalancePercent}% ultraEstable=${saved.ultraStableLongStrips}",
+            "Ajustes: brillo=${saved.brightness}% minPulso=${saved.pulseMinBrightness}% vel=${saved.transitionSpeed} suavColor=${saved.colorSmoothingSpeed} pureCal=${saved.pureLedCalibration} balTiras=${saved.stripBalancePercent}% ord7B=${saved.strip7bColorOrder?.id ?: "Auto"} ord7E=${saved.footwell7eColorOrder?.id ?: "Auto"} ultraEstable=${saved.ultraStableLongStrips}",
             "Color vivo: ${hex6(pb.liveLedArgb)} @ ${pb.liveBrightnessPercent}% | Paleta: $palStr",
             "Track: ${pb.track?.title ?: "Ninguno"} (${pb.track?.id ?: "-"})",
             "BLE Controladores: $devsSummary",
@@ -1784,11 +1792,11 @@ class SyncEngine(
                     }
                     delay(900L)
 
-                    bleManager.setStatusMessage("Reseteando luces (3/4): enviando orden hardware RGB (7E 00 08 01)…")
+                    bleManager.setStatusMessage("Reseteando luces (3/4): enviando orden hardware RGB (7E 00 08 / 00 81)…")
                     bleManager.sendControlPacketsAll { profile ->
-                        listOfNotNull(LedProtocol.buildHardwareColorOrderPacket(profile, ColorOrder.RGB))
+                        LedProtocol.buildHardwareColorOrderPackets(profile, ColorOrder.RGB)
                     }
-                    delay(850L)
+                    delay(1050L)
 
                     val primaries = listOf(
                         "ROJO PURO" to 0xFFFF0000.toInt(),
@@ -1829,6 +1837,8 @@ class SyncEngine(
                     .remove("strip_balance_percent")
                     .remove("ultra_stable_long_strips")
                     .remove("color_order")
+                    .remove("strip_7b_color_order")
+                    .remove("footwell_7e_color_order")
                     .remove("protocol_id")
                     .commit()
 
@@ -1944,12 +1954,12 @@ class SyncEngine(
                 animationJob = null
                 val samplePkt = LedProtocol.buildHardwareColorOrderPacket(ProtocolProfile.ELK_LED_LAMP, order)
                 val orderHex = samplePkt?.getOrNull(3)?.let { "%02X".format(it) } ?: "--"
-                DiagnosticLogger.log("HW", "Enviando orden hardware ${order.label} (7E 00 08 $orderHex 00 00 00 00 EF)")
-                bleManager.setStatusMessage("Enviando orden hardware ${order.label} (7E 00 08 $orderHex)…")
+                DiagnosticLogger.log("HW", "Enviando orden hardware ${order.label} (7E 00 08 $orderHex + 7E 00 81)")
+                bleManager.setStatusMessage("Enviando orden hardware ${order.label} (7E 00 08 $orderHex + 00 81)…")
                 bleManager.sendControlPacketsAll { profile ->
-                    listOfNotNull(LedProtocol.buildHardwareColorOrderPacket(profile, order))
+                    LedProtocol.buildHardwareColorOrderPackets(profile, order)
                 }
-                delay(550L)
+                delay(750L)
 
                 bleManager.setStatusMessage("Orden ${order.label} enviado -> comprobando ROJO PURO (FF 00 00)…")
                 bleManager.sendLiveColorAll(
@@ -1994,6 +2004,50 @@ class SyncEngine(
             if (saved.powerOn) {
                 val color = if (saved.syncEnabled) _playback.value.liveLedArgb else saved.manualColorArgb
                 sendColorWithPrefs(color, saved)
+            }
+        }
+    }
+
+    fun setStrip7bColorOrder(order: ColorOrder?) {
+        lockPrefs.edit().putString("strip_7b_color_order", order?.id.orEmpty()).commit()
+        _prefs.update { it.copy(strip7bColorOrder = order) }
+        val savedNow = _prefs.value
+        bleManager.setChannelColorOrderOverrides(order, savedNow.footwell7eColorOrder)
+        DiagnosticLogger.log("COLOR", "Orden canal 7B (tiras) -> ${order?.id ?: "Auto"}")
+        scope.launch {
+            prefsStore.setStrip7bColorOrder(order)
+            val saved = _prefs.value
+            if (saved.powerOn && bleState.value.isConnected) {
+                bleManager.sendLiveColorAll(
+                    argb = 0xFFFF0000.toInt(),
+                    brightnessPercent = 100,
+                    colorOrder = saved.colorOrder,
+                    pureLedCalibration = false,
+                    stripBalancePercent = 0,
+                )
+                bleManager.forceRefreshLive()
+            }
+        }
+    }
+
+    fun setFootwell7eColorOrder(order: ColorOrder?) {
+        lockPrefs.edit().putString("footwell_7e_color_order", order?.id.orEmpty()).commit()
+        _prefs.update { it.copy(footwell7eColorOrder = order) }
+        val savedNow = _prefs.value
+        bleManager.setChannelColorOrderOverrides(savedNow.strip7bColorOrder, order)
+        DiagnosticLogger.log("COLOR", "Orden canal 7E (puertas/pies) -> ${order?.id ?: "Auto"}")
+        scope.launch {
+            prefsStore.setFootwell7eColorOrder(order)
+            val saved = _prefs.value
+            if (saved.powerOn && bleState.value.isConnected) {
+                bleManager.sendLiveColorAll(
+                    argb = 0xFFFF0000.toInt(),
+                    brightnessPercent = 100,
+                    colorOrder = saved.colorOrder,
+                    pureLedCalibration = false,
+                    stripBalancePercent = 0,
+                )
+                bleManager.forceRefreshLive()
             }
         }
     }

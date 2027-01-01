@@ -77,6 +77,8 @@ fun BluetoothScreen(
     onSelectDeviceProtocol: (String, ProtocolProfile) -> Unit,
     onSelectColorOrder: (ColorOrder) -> Unit,
     onSelectDeviceColorOrder: (String, ColorOrder?) -> Unit,
+    onSelectStrip7bColorOrder: (ColorOrder?) -> Unit,
+    onSelectFootwell7eColorOrder: (ColorOrder?) -> Unit,
     onTogglePureCalibration: (Boolean) -> Unit,
     onStripBalanceChange: (Int) -> Unit,
     onToggleUltraStableLongStrips: (Boolean) -> Unit,
@@ -127,7 +129,11 @@ fun BluetoothScreen(
                 HardwareLedLampConfigCard(
                     isConnected = ble.isConnected,
                     isBusy = state.playback.isResettingControllers || state.playback.isRunningColorTest,
+                    strip7bColorOrder = state.prefs.strip7bColorOrder,
+                    footwell7eColorOrder = state.prefs.footwell7eColorOrder,
                     onApplyHardwareColorOrder = onApplyHardwareColorOrder,
+                    onSelectStrip7bColorOrder = onSelectStrip7bColorOrder,
+                    onSelectFootwell7eColorOrder = onSelectFootwell7eColorOrder,
                     onRunRgbPrimaryTest = onRunRgbPrimaryTest,
                 )
                 Ts10AutoStartPermissionsCard(
@@ -203,7 +209,11 @@ fun BluetoothScreen(
             HardwareLedLampConfigCard(
                 isConnected = ble.isConnected,
                 isBusy = state.playback.isResettingControllers || state.playback.isRunningColorTest,
+                strip7bColorOrder = state.prefs.strip7bColorOrder,
+                footwell7eColorOrder = state.prefs.footwell7eColorOrder,
                 onApplyHardwareColorOrder = onApplyHardwareColorOrder,
+                onSelectStrip7bColorOrder = onSelectStrip7bColorOrder,
+                onSelectFootwell7eColorOrder = onSelectFootwell7eColorOrder,
                 onRunRgbPrimaryTest = onRunRgbPrimaryTest,
             )
             DiagnosticReporterCard(

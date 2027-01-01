@@ -74,6 +74,8 @@ data class SavedAppPrefs(
     val colorOrder: ColorOrder = ColorOrder.RGB,
     val deviceProfiles: Map<String, ProtocolProfile> = emptyMap(),
     val deviceColorOrders: Map<String, ColorOrder> = emptyMap(),
+    val strip7bColorOrder: ColorOrder? = null,
+    val footwell7eColorOrder: ColorOrder? = null,
     val pureLedCalibration: Boolean = true,
     val stripBalancePercent: Int = 0,
     val ultraStableLongStrips: Boolean = true,
@@ -128,6 +130,8 @@ class PrefsStore(context: Context) {
         val COLOR_ORDER = stringPreferencesKey("led_color_order")
         val DEVICE_PROFILES_SET = stringSetPreferencesKey("device_protocols_set")
         val DEVICE_COLOR_ORDERS_SET = stringSetPreferencesKey("device_color_orders_set")
+        val STRIP_7B_COLOR_ORDER = stringPreferencesKey("strip_7b_color_order")
+        val FOOTWELL_7E_COLOR_ORDER = stringPreferencesKey("footwell_7e_color_order")
         val PURE_LED_CAL = booleanPreferencesKey("led_pure_calibration")
         val STRIP_BALANCE_PERCENT = intPreferencesKey("strip_balance_percent")
         val ULTRA_STABLE_LONG_STRIPS = booleanPreferencesKey("ultra_stable_long_strips")
@@ -205,6 +209,8 @@ class PrefsStore(context: Context) {
             colorOrder = ColorOrder.fromId(p[Keys.COLOR_ORDER]),
             deviceProfiles = devProfiles,
             deviceColorOrders = devColorOrders,
+            strip7bColorOrder = p[Keys.STRIP_7B_COLOR_ORDER]?.takeIf { it.isNotBlank() }?.let(ColorOrder::fromId),
+            footwell7eColorOrder = p[Keys.FOOTWELL_7E_COLOR_ORDER]?.takeIf { it.isNotBlank() }?.let(ColorOrder::fromId),
             pureLedCalibration = p[Keys.PURE_LED_CAL] ?: true,
             stripBalancePercent = (p[Keys.STRIP_BALANCE_PERCENT] ?: 0).coerceIn(0, 100),
             ultraStableLongStrips = p[Keys.ULTRA_STABLE_LONG_STRIPS] ?: true,
@@ -341,6 +347,20 @@ class PrefsStore(context: Context) {
         }
     }
 
+    suspend fun setStrip7bColorOrder(order: ColorOrder?) {
+        dataStore.edit { p ->
+            if (order == null) p.remove(Keys.STRIP_7B_COLOR_ORDER)
+            else p[Keys.STRIP_7B_COLOR_ORDER] = order.id
+        }
+    }
+
+    suspend fun setFootwell7eColorOrder(order: ColorOrder?) {
+        dataStore.edit { p ->
+            if (order == null) p.remove(Keys.FOOTWELL_7E_COLOR_ORDER)
+            else p[Keys.FOOTWELL_7E_COLOR_ORDER] = order.id
+        }
+    }
+
     suspend fun setPureLedCalibration(enabled: Boolean) {
         dataStore.edit { it[Keys.PURE_LED_CAL] = enabled }
     }
@@ -468,6 +488,8 @@ class PrefsStore(context: Context) {
             p.remove(Keys.BLE_NAME)
             p.remove(Keys.DEVICE_PROFILES_SET)
             p.remove(Keys.DEVICE_COLOR_ORDERS_SET)
+            p.remove(Keys.STRIP_7B_COLOR_ORDER)
+            p.remove(Keys.FOOTWELL_7E_COLOR_ORDER)
             p.remove(Keys.TRACK_COLOR_SLOTS_SET)
             p[Keys.PROTOCOL_ID] = ProtocolProfile.AUTO.id
             p[Keys.COLOR_ORDER] = ColorOrder.RGB.id

@@ -77,6 +77,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setColorOrder(order: ColorOrder) = engine.setColorOrder(order)
     fun setDeviceColorOrder(address: String, order: ColorOrder?) =
         engine.setDeviceColorOrder(address, order)
+    fun setStrip7bColorOrder(order: ColorOrder?) = engine.setStrip7bColorOrder(order)
+    fun setFootwell7eColorOrder(order: ColorOrder?) = engine.setFootwell7eColorOrder(order)
     fun setPureLedCalibration(enabled: Boolean) = engine.setPureLedCalibration(enabled)
     fun setStripBalancePercent(percent: Int) = engine.setStripBalancePercent(percent)
     fun setUltraStableLongStrips(enabled: Boolean) = engine.setUltraStableLongStrips(enabled)

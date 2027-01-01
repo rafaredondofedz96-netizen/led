@@ -176,6 +176,28 @@ class ExampleUnitTest {
         assertEquals("7E 00 08 03 00 00 00 00 EF", LedProtocol.toHexString(grbPkt!!))
 
         assertNull(LedProtocol.buildHardwareColorOrderPacket(ProtocolProfile.LEDCAR_01_ONLY_7B, ColorOrder.RGB))
+
+        val dualGrb = LedProtocol.buildHardwareColorOrderPackets(ProtocolProfile.LEDCAR_01, ColorOrder.GRB)
+        assertEquals(2, dualGrb.size)
+        assertEquals("7E 00 08 03 00 00 00 00 EF", LedProtocol.toHexString(dualGrb[0]))
+        assertEquals("7E 00 81 02 01 03 00 00 EF", LedProtocol.toHexString(dualGrb[1]))
+
+        val splitOrders = LedProtocol.buildColorPackets(
+            profile = ProtocolProfile.LEDCAR_01,
+            stripArgb = 0xFFFF0000.toInt(),
+            footwellArgb = 0xFFFF0000.toInt(),
+            brightnessPercent = 100,
+            colorOrder = ColorOrder.RGB,
+            pureLedCalibration = false,
+            stripBalancePercent = 0,
+            strip7bColorOrder = ColorOrder.RGB,
+            footwell7eColorOrder = ColorOrder.GRB,
+        )
+        // 7B stays RGB (FF 00 00) while 7E swaps R<->G (00 FF 00)
+        assertEquals(0xFF.toByte(), splitOrders[0][3])
+        assertEquals(0x00.toByte(), splitOrders[0][4])
+        assertEquals(0x00.toByte(), splitOrders[1][4])
+        assertEquals(0xFF.toByte(), splitOrders[1][5])
     }
 
     @Test
