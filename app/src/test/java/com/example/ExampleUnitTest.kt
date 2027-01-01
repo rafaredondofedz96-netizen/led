@@ -12,6 +12,8 @@ import com.example.update.GitHubUpdateChecker
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -161,6 +163,19 @@ class ExampleUnitTest {
         assertEquals(0x20.toByte(), fullBrightPkts[0][3])
         assertEquals(0x64.toByte(), fullBrightPkts[0][4])
         assertEquals(0x64.toByte(), fullBrightPkts[1][3])
+    }
+
+    @Test
+    fun `hardware 7E color order packet emits expected pin mapping`() {
+        val rgbPkt = LedProtocol.buildHardwareColorOrderPacket(ProtocolProfile.LEDCAR_01, ColorOrder.RGB)
+        assertNotNull(rgbPkt)
+        assertEquals("7E 00 08 01 00 00 00 00 EF", LedProtocol.toHexString(rgbPkt!!))
+
+        val grbPkt = LedProtocol.buildHardwareColorOrderPacket(ProtocolProfile.ELK_LED_LAMP, ColorOrder.GRB)
+        assertNotNull(grbPkt)
+        assertEquals("7E 00 08 03 00 00 00 00 EF", LedProtocol.toHexString(grbPkt!!))
+
+        assertNull(LedProtocol.buildHardwareColorOrderPacket(ProtocolProfile.LEDCAR_01_ONLY_7B, ColorOrder.RGB))
     }
 
     @Test

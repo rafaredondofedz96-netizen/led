@@ -68,6 +68,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun disconnectBleDevice(address: String) = engine.disconnectBleDevice(address)
     fun disconnectAllBle() = engine.disconnectAllBleDevices()
     fun fullResetLightsAndControllers() = engine.fullResetLightsAndControllers()
+    fun runRgbPrimaryTest() = engine.runRgbPrimaryTest()
+    fun applyHardwareColorOrder(order: ColorOrder) = engine.applyHardwareColorOrder(order)
     fun testBleDevice(address: String) = engine.testBleDevice(address)
     fun setProtocolProfile(profile: ProtocolProfile) = engine.setProtocolProfile(profile)
     fun setDeviceProtocol(address: String, profile: ProtocolProfile) =

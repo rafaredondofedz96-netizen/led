@@ -377,6 +377,35 @@ object LedProtocol {
         }
     }
 
+    /**
+     * Builds the documented 0x7E hardware pin/channel-order frame (ELK/LEDCAR RGB sub-channel):
+     * 7E 00 08 [order] 00 00 00 00 EF
+     * where order = 01:RGB, 02:RBG, 03:GRB, 04:GBR, 05:BRG, 06:BGR.
+     * Returns null for protocols that do not use the 0x7E frame.
+     */
+    fun buildHardwareColorOrderPacket(
+        profile: ProtocolProfile,
+        colorOrder: ColorOrder,
+    ): ByteArray? {
+        val p = if (profile == ProtocolProfile.AUTO) ProtocolProfile.LEDCAR_01 else profile
+        return when (p) {
+            ProtocolProfile.LEDCAR_01,
+            ProtocolProfile.ELK_LED_LAMP,
+            ProtocolProfile.AUTO -> {
+                val orderByte: Byte = when (colorOrder) {
+                    ColorOrder.RGB -> 0x01
+                    ColorOrder.RBG -> 0x02
+                    ColorOrder.GRB -> 0x03
+                    ColorOrder.GBR -> 0x04
+                    ColorOrder.BRG -> 0x05
+                    ColorOrder.BGR -> 0x06
+                }
+                byteArrayOf(0x7E, 0x00, 0x08, orderByte, 0x00, 0x00, 0x00, 0x00, 0xEF.toByte())
+            }
+            else -> null
+        }
+    }
+
     fun toHexString(bytes: ByteArray): String =
         bytes.joinToString(" ") { "%02X".format(it) }
 }

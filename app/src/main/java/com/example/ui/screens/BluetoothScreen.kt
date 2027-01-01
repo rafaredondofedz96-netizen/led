@@ -70,6 +70,8 @@ fun BluetoothScreen(
     onDisconnectDevice: (String) -> Unit,
     onDisconnectAll: () -> Unit,
     onFullResetControllers: () -> Unit,
+    onRunRgbPrimaryTest: () -> Unit,
+    onApplyHardwareColorOrder: (ColorOrder) -> Unit,
     onTestDevice: (String) -> Unit,
     onSelectProtocol: (ProtocolProfile) -> Unit,
     onSelectDeviceProtocol: (String, ProtocolProfile) -> Unit,
@@ -121,6 +123,12 @@ fun BluetoothScreen(
                     onToggleAutoEnableBluetooth = onToggleAutoEnableBluetooth,
                     onToggleSyncRadioButtonColor = onToggleSyncRadioButtonColor,
                     onEnableBluetoothNow = onEnableBluetoothNow,
+                )
+                HardwareLedLampConfigCard(
+                    isConnected = ble.isConnected,
+                    isBusy = state.playback.isResettingControllers || state.playback.isRunningColorTest,
+                    onApplyHardwareColorOrder = onApplyHardwareColorOrder,
+                    onRunRgbPrimaryTest = onRunRgbPrimaryTest,
                 )
                 Ts10AutoStartPermissionsCard(
                     hasOverlayPermission = hasOverlayPermission,
@@ -192,6 +200,12 @@ fun BluetoothScreen(
                 onToggleSyncRadioButtonColor = onToggleSyncRadioButtonColor,
                 onEnableBluetoothNow = onEnableBluetoothNow,
             )
+            HardwareLedLampConfigCard(
+                isConnected = ble.isConnected,
+                isBusy = state.playback.isResettingControllers || state.playback.isRunningColorTest,
+                onApplyHardwareColorOrder = onApplyHardwareColorOrder,
+                onRunRgbPrimaryTest = onRunRgbPrimaryTest,
+            )
             DiagnosticReporterCard(
                 stats = state.diagnosticStats,
                 onBuildReport = onBuildDiagnosticReport,
@@ -255,6 +269,7 @@ private fun ConnectionStatusCard(
     val activeNodes = ble.devicesByAddress.values.toList()
     var showFullResetDialog by remember { mutableStateOf(false) }
     val isResetting = state.playback.isResettingControllers
+    val isRunningColorTest = state.playback.isRunningColorTest
 
     if (showFullResetDialog) {
         AlertDialog(
@@ -276,7 +291,7 @@ private fun ConnectionStatusCard(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Esto apagará y encenderá tus controladores en Blanco Puro (1,5 s), pondrá todo en modo de fábrica seguro (AUTO, RGB, Igualar Tiras 0%, sin filtros, Color Fijo, brillo 100%), limpiará la caché Bluetooth y olvidará los controladores guardados para buscarlos de nuevo.",
+                        text = "Esto apaga y enciende los controladores al 100%, envía el comando hardware de orden RGB (7E 00 08 01), hace un test Rojo → Verde → Azul para detectar tiras invertidas, deja la app en valores de fábrica (AUTO, RGB, Igualar Tiras 0%, brillo 100%) y borra la caché Bluetooth.",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Text(
@@ -285,7 +300,7 @@ private fun ConnectionStatusCard(
                         color = SpotifyGreen,
                     )
                     Text(
-                        text = "Si alguna tira sigue con la intro multicolor o colores cambiados tras el reset, corta la corriente de 12V de las cajas LED durante 15 segundos y revisa su orden RGB/GRB.",
+                        text = "Aviso: las cajas LEDCAR-01 no tienen comando BLE universal de fábrica para la intro multicolor ni para la memoria interna de cada sub-tira. Si en Rojo puro alguna tira sigue saliendo verde (GRB) o mantiene la intro multicolor al dar contacto, ajústalo en la app original LED LAMP o corta 12V durante 15 s.",
                         style = MaterialTheme.typography.bodySmall,
                         color = AmberWarn,
                     )
@@ -629,7 +644,7 @@ private fun ConnectionStatusCard(
 
             OutlinedButton(
                 onClick = { showFullResetDialog = true },
-                enabled = !isResetting,
+                enabled = !isResetting && !isRunningColorTest,
                 border = BorderStroke(1.dp, CoralError.copy(alpha = 0.75f)),
                 modifier = Modifier
                     .fillMaxWidth()

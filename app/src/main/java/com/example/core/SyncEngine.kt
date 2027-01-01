@@ -65,6 +65,7 @@ data class LivePlaybackState(
     val authError: String? = null,
     val isRadioButtonLedSupported: Boolean = false,
     val isResettingControllers: Boolean = false,
+    val isRunningColorTest: Boolean = false,
 )
 
 class SyncEngine(
@@ -1750,7 +1751,7 @@ class SyncEngine(
     }
 
     fun fullResetLightsAndControllers() {
-        if (_playback.value.isResettingControllers) return
+        if (_playback.value.isResettingControllers || _playback.value.isRunningColorTest) return
         scope.launch {
             _playback.update { it.copy(isResettingControllers = true) }
             try {
@@ -1769,11 +1770,11 @@ class SyncEngine(
 
                 val hadConnected = bleState.value.isConnected
                 if (hadConnected) {
-                    bleManager.setStatusMessage("Reseteando luces (1/3): apagando tiras y reposapiés…")
+                    bleManager.setStatusMessage("Reseteando luces (1/4): apagando tiras y reposapiés…")
                     bleManager.sendPowerAll(false)
                     delay(1800L)
 
-                    bleManager.setStatusMessage("Reseteando luces (2/3): encendiendo en modo estático…")
+                    bleManager.setStatusMessage("Reseteando luces (2/4): encendiendo y fijando brillo 100%…")
                     bleManager.sendPowerAll(true)
                     delay(900L)
 
@@ -1783,16 +1784,29 @@ class SyncEngine(
                     }
                     delay(900L)
 
-                    bleManager.setStatusMessage("Reseteando luces (3/3): verificando Blanco Puro (RGB sin filtros)…")
-                    bleManager.sendLiveColorAll(
-                        argb = 0xFFFFFFFF.toInt(),
-                        brightnessPercent = 100,
-                        colorOrder = ColorOrder.RGB,
-                        pureLedCalibration = false,
-                        stripBalancePercent = 0,
+                    bleManager.setStatusMessage("Reseteando luces (3/4): enviando orden hardware RGB (7E 00 08 01)…")
+                    bleManager.sendControlPacketsAll { profile ->
+                        listOfNotNull(LedProtocol.buildHardwareColorOrderPacket(profile, ColorOrder.RGB))
+                    }
+                    delay(850L)
+
+                    val primaries = listOf(
+                        "ROJO PURO" to 0xFFFF0000.toInt(),
+                        "VERDE PURO" to 0xFF00FF00.toInt(),
+                        "AZUL PURO" to 0xFF0000FF.toInt(),
                     )
-                    bleManager.forceRefreshLive()
-                    delay(2000L)
+                    for ((label, argb) in primaries) {
+                        bleManager.setStatusMessage("Reseteando luces (4/4): comprobando $label…")
+                        bleManager.sendLiveColorAll(
+                            argb = argb,
+                            brightnessPercent = 100,
+                            colorOrder = ColorOrder.RGB,
+                            pureLedCalibration = false,
+                            stripBalancePercent = 0,
+                        )
+                        bleManager.forceRefreshLive()
+                        delay(1600L)
+                    }
                 }
 
                 // Clear all lighting/calibration lock overrides while keeping TS10 auto-start & radio LED toggles.
@@ -1854,6 +1868,110 @@ class SyncEngine(
                 }
             } finally {
                 _playback.update { it.copy(isResettingControllers = false) }
+            }
+        }
+    }
+
+    /**
+     * Non-destructive live diagnostic: sends raw pure Red -> Green -> Blue -> White
+     * with no calibration filters or balance so any strip with swapped channels (e.g. GRB)
+     * stands out immediately without disconnecting or wiping saved devices.
+     */
+    fun runRgbPrimaryTest() {
+        if (!bleState.value.isConnected ||
+            _playback.value.isResettingControllers ||
+            _playback.value.isRunningColorTest
+        ) {
+            return
+        }
+        scope.launch {
+            _playback.update { it.copy(isRunningColorTest = true) }
+            try {
+                DiagnosticLogger.log("DIAG", "Iniciando test RGB puro (sin filtros ni balance)")
+                animationJob?.cancel()
+                animationJob = null
+                val steps = listOf(
+                    "ROJO PURO (FF 00 00)" to 0xFFFF0000.toInt(),
+                    "VERDE PURO (00 FF 00)" to 0xFF00FF00.toInt(),
+                    "AZUL PURO (00 00 FF)" to 0xFF0000FF.toInt(),
+                    "BLANCO PURO (FF FF FF)" to 0xFFFFFFFF.toInt(),
+                )
+                for ((idx, entry) in steps.withIndex()) {
+                    if (!bleState.value.isConnected) break
+                    val (label, argb) = entry
+                    bleManager.setStatusMessage("Test color ${idx + 1}/4: $label")
+                    bleManager.sendLiveColorAll(
+                        argb = argb,
+                        brightnessPercent = 100,
+                        colorOrder = ColorOrder.RGB,
+                        pureLedCalibration = false,
+                        stripBalancePercent = 0,
+                    )
+                    bleManager.forceRefreshLive()
+                    delay(if (idx < 3) 2400L else 1400L)
+                }
+                bleManager.setStatusMessage(
+                    "Test terminado. Si alguna tira salió verde en rojo, tiene el orden GRB en su caja (ajústalo en LED LAMP)."
+                )
+            } finally {
+                _playback.update { it.copy(isRunningColorTest = false) }
+                val saved = _prefs.value
+                ensureLoopsState(saved)
+                if (saved.powerOn && bleState.value.isConnected) {
+                    val color = if (saved.syncEnabled) _playback.value.liveLedArgb else saved.manualColorArgb
+                    sendColorWithPrefs(color, saved)
+                }
+            }
+        }
+    }
+
+    /**
+     * Sends the documented 7E hardware pin-order command (7E 00 08 [01..06] 00 00 00 00 EF)
+     * to connected controllers, then shows raw pure Red (no filters or balance) so the user
+     * can immediately confirm whether all strips now render pure Red identically.
+     */
+    fun applyHardwareColorOrder(order: ColorOrder) {
+        if (!bleState.value.isConnected ||
+            _playback.value.isResettingControllers ||
+            _playback.value.isRunningColorTest
+        ) {
+            return
+        }
+        scope.launch {
+            _playback.update { it.copy(isRunningColorTest = true) }
+            try {
+                animationJob?.cancel()
+                animationJob = null
+                val samplePkt = LedProtocol.buildHardwareColorOrderPacket(ProtocolProfile.ELK_LED_LAMP, order)
+                val orderHex = samplePkt?.getOrNull(3)?.let { "%02X".format(it) } ?: "--"
+                DiagnosticLogger.log("HW", "Enviando orden hardware ${order.label} (7E 00 08 $orderHex 00 00 00 00 EF)")
+                bleManager.setStatusMessage("Enviando orden hardware ${order.label} (7E 00 08 $orderHex)…")
+                bleManager.sendControlPacketsAll { profile ->
+                    listOfNotNull(LedProtocol.buildHardwareColorOrderPacket(profile, order))
+                }
+                delay(550L)
+
+                bleManager.setStatusMessage("Orden ${order.label} enviado -> comprobando ROJO PURO (FF 00 00)…")
+                bleManager.sendLiveColorAll(
+                    argb = 0xFFFF0000.toInt(),
+                    brightnessPercent = 100,
+                    colorOrder = ColorOrder.RGB,
+                    pureLedCalibration = false,
+                    stripBalancePercent = 0,
+                )
+                bleManager.forceRefreshLive()
+                delay(3200L)
+                bleManager.setStatusMessage(
+                    "Orden HW ${order.label} aplicado. Si alguna tira no quedó en rojo, prueba otro chip HW o revisa la caja en LED LAMP."
+                )
+            } finally {
+                _playback.update { it.copy(isRunningColorTest = false) }
+                val saved = _prefs.value
+                ensureLoopsState(saved)
+                if (saved.powerOn && bleState.value.isConnected) {
+                    val color = if (saved.syncEnabled) _playback.value.liveLedArgb else saved.manualColorArgb
+                    sendColorWithPrefs(color, saved)
+                }
             }
         }
     }
